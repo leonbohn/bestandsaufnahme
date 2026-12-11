@@ -1,0 +1,227 @@
+mod cache;
+mod domain;
+mod store;
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{
+        HeaderMap, StatusCode,
+        header::{CACHE_CONTROL, CONTENT_TYPE},
+    },
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use cache::{Cache, ImageInfo};
+use clap::Parser;
+use domain::{Issue, Room, validate};
+use serde::Serialize;
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc};
+use store::{Error, Store};
+
+#[derive(Parser)]
+struct Config {
+    #[arg(long, env = "DATA_DIR")]
+    data_dir: PathBuf,
+    /// Bind to loopback only; auth is nginx's job.
+    #[arg(long, env = "LISTEN", default_value = "127.0.0.1:3000")]
+    listen: SocketAddr,
+    #[arg(long, env = "PREVIEW_MAX_EDGE", default_value_t = 2000)]
+    preview_max_edge: u32,
+    #[arg(long, env = "EXPORT_MAX_EDGE", default_value_t = 3000)]
+    export_max_edge: u32,
+}
+
+#[derive(Clone)]
+struct App {
+    store: Arc<Store>,
+    cache: Arc<Cache>,
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let code = match &self {
+            Error::NotFound => StatusCode::NOT_FOUND,
+            Error::BadName => StatusCode::BAD_REQUEST,
+            Error::Conflict(_) => StatusCode::CONFLICT,
+            _ => {
+                tracing::error!("{self}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        (code, self.to_string()).into_response()
+    }
+}
+
+#[derive(Serialize)]
+struct RoomInfo {
+    id: String,
+    name: String,
+    surfaces_with_overview: usize,
+    issues: usize,
+}
+
+#[derive(Serialize)]
+struct RoomView {
+    room: Room,
+    files: BTreeMap<String, Vec<String>>,
+    images: BTreeMap<String, Vec<ImageInfo>>,
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+async fn rooms(State(s): State<App>) -> Result<Json<Vec<RoomInfo>>, Error> {
+    blocking(move || {
+        s.store
+            .list_rooms()?
+            .into_iter()
+            .map(|id| {
+                let room = s.store.load(&id)?;
+                let issues = validate(&room, &s.store.files(&id)?).len();
+                let surfaces_with_overview = room
+                    .surfaces
+                    .values()
+                    .filter(|x| x.overview.is_some())
+                    .count();
+                Ok(RoomInfo {
+                    name: room.name,
+                    id,
+                    surfaces_with_overview,
+                    issues,
+                })
+            })
+            .collect::<Result<_, Error>>()
+            .map(Json)
+    })
+    .await
+}
+
+async fn room(State(s): State<App>, Path(id): Path<String>) -> Result<Json<RoomView>, Error> {
+    blocking(move || {
+        let files = s.store.files(&id)?;
+        Ok(Json(RoomView {
+            room: s.store.load(&id)?,
+            images: images_of(&s, &id, &files),
+            files,
+        }))
+    })
+    .await
+}
+
+/// Info for every readable image; a broken file is logged and left out instead of failing the room.
+fn images_of(
+    s: &App,
+    room: &str,
+    files: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<ImageInfo>> {
+    let mut out = BTreeMap::new();
+    for (surface, names) in files {
+        let infos = names
+            .iter()
+            .filter_map(|f| {
+                s.cache
+                    .info(room, surface, f)
+                    .inspect_err(|e| tracing::warn!("{room}/{surface}/{f}: {e}"))
+                    .ok()
+            })
+            .collect();
+        out.insert(surface.clone(), infos);
+    }
+    out
+}
+
+async fn img(
+    State(s): State<App>,
+    Path((variant, key)): Path<(String, String)>,
+) -> Result<Response, Error> {
+    let key = key.strip_suffix(".jpg").ok_or(Error::NotFound)?;
+    let bytes = tokio::fs::read(s.cache.get(&variant, key).await?).await?;
+    Ok((
+        [
+            (CONTENT_TYPE, "image/jpeg"),
+            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn put_room(
+    State(s): State<App>,
+    Path(id): Path<String>,
+    h: HeaderMap,
+    Json(r): Json<Room>,
+) -> Result<Json<Room>, Error> {
+    let expected = h
+        .get("if-match")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim_matches('"').parse().ok())
+        .ok_or(Error::BadName)?;
+    blocking(move || s.store.save(&id, expected, r).map(Json)).await
+}
+
+async fn issues(State(s): State<App>) -> Result<Json<BTreeMap<String, Vec<Issue>>>, Error> {
+    blocking(move || {
+        let mut out = BTreeMap::new();
+        for id in s.store.list_rooms()? {
+            let v = validate(&s.store.load(&id)?, &s.store.files(&id)?);
+            if !v.is_empty() {
+                out.insert(id, v);
+            }
+        }
+        Ok(Json(out))
+    })
+    .await
+}
+
+fn router(s: App) -> Router {
+    Router::new()
+        .route("/api/rooms", get(rooms))
+        .route("/api/rooms/{room}", get(room).put(put_room))
+        .route("/api/validate", get(issues))
+        .route("/img/{variant}/{key}", get(img))
+        .with_state(s)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt::init();
+    let c = Config::parse();
+    let state = App {
+        cache: Arc::new(Cache::new(
+            &c.data_dir,
+            c.preview_max_edge,
+            c.export_max_edge,
+        )),
+        store: Arc::new(Store::new(c.data_dir)),
+    };
+    // Warm the cache in the background; GET /api/rooms/{room} registers keys on demand either way.
+    let s2 = state.clone();
+    let s3 = state.clone();
+    tokio::spawn(async move {
+        let infos = tokio::task::spawn_blocking(move || {
+            let mut all = vec![];
+            for id in s2.store.list_rooms().unwrap_or_default() {
+                if let Ok(files) = s2.store.files(&id) {
+                    all.extend(images_of(&s2, &id, &files).into_values().flatten());
+                }
+            }
+            all
+        })
+        .await
+        .unwrap_or_default();
+        tracing::info!("warming cache for {} images", infos.len());
+        state.cache.warm(infos).await;
+    });
+    let app = router(s3);
+    let l = tokio::net::TcpListener::bind(c.listen).await?;
+    tracing::info!("listening on {}", c.listen);
+    axum::serve(l, app).await?;
+    Ok(())
+}

@@ -1,0 +1,252 @@
+//! Pure domain logic: data model, derived numbering, path whitelist. No axum, no I/O.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const SURFACES: [&str; 6] = ["W1", "W2", "W3", "W4", "D", "B"];
+
+pub type Point = [f64; 2];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Room {
+    pub schema: u32,
+    pub revision: u64,
+    pub name: String,
+    #[serde(default)]
+    pub floor: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub surfaces: BTreeMap<String, Surface>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Surface {
+    pub overview: Option<Overview>,
+    #[serde(default)]
+    pub details: BTreeMap<String, Detail>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Overview {
+    pub file: String,
+    #[serde(default)]
+    pub arrows: Vec<OverviewArrow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OverviewArrow {
+    pub id: String,
+    pub from: Point,
+    pub to: Point,
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Detail {
+    #[serde(default)]
+    pub arrows: Vec<DetailArrow>,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DetailArrow {
+    pub id: String,
+    pub from: Point,
+    pub to: Point,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl Room {
+    pub fn new(name: &str) -> Self {
+        Room {
+            schema: 1,
+            revision: 0,
+            name: name.into(),
+            floor: String::new(),
+            note: String::new(),
+            surfaces: BTreeMap::new(),
+        }
+    }
+}
+
+impl Surface {
+    /// Number of a detail image = 1-based position of the first overview arrow pointing at it.
+    pub fn detail_number(&self, file: &str) -> Option<usize> {
+        let arrows = &self.overview.as_ref()?.arrows;
+        arrows
+            .iter()
+            .position(|a| a.detail.as_deref() == Some(file))
+            .map(|i| i + 1)
+    }
+
+    /// Display numbers of a detail image's arrows ("3.1", "3.2", ...); empty if unreferenced.
+    #[allow(dead_code)] // used by the export (M7)
+    pub fn detail_arrow_numbers(&self, file: &str) -> Vec<String> {
+        let (Some(n), Some(d)) = (self.detail_number(file), self.details.get(file)) else {
+            return vec![];
+        };
+        (1..=d.arrows.len()).map(|i| format!("{n}.{i}")).collect()
+    }
+}
+
+/// Whitelist for room, file and path-segment names: no separators, `..`, hidden or control chars.
+pub fn valid_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 255
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && !s.chars().any(|c| c == '/' || c == '\\' || c.is_control())
+}
+
+pub fn valid_surface(s: &str) -> bool {
+    SURFACES.contains(&s)
+}
+
+/// Human name from a folder id: `R01_Flur` -> `Flur`.
+pub fn default_name(id: &str) -> String {
+    id.split_once('_').map_or(id, |(_, n)| n).replace('_', " ")
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Issue {
+    pub surface: String,
+    pub file: Option<String>,
+    pub problem: String,
+}
+
+/// Validate a room against the files that exist per surface (`files`: surface -> file names).
+pub fn validate(room: &Room, files: &BTreeMap<String, Vec<String>>) -> Vec<Issue> {
+    let mut out = vec![];
+    let mut add = |s: &str, f: Option<&str>, p: &str| {
+        out.push(Issue {
+            surface: s.into(),
+            file: f.map(Into::into),
+            problem: p.into(),
+        })
+    };
+    let has = |s: &str, f: &str| files.get(s).is_some_and(|v| v.iter().any(|x| x == f));
+    for (s, surf) in &room.surfaces {
+        if !valid_surface(s) {
+            add(s, None, "unbekannte Fläche");
+            continue;
+        }
+        let Some(ov) = &surf.overview else {
+            add(s, None, "Fläche ohne Übersicht");
+            continue;
+        };
+        if !has(s, &ov.file) {
+            add(s, Some(&ov.file), "Datei fehlt");
+        }
+        for a in &ov.arrows {
+            match &a.detail {
+                Some(d) if !has(s, d) => add(s, Some(d), "Datei fehlt"),
+                Some(d) if !surf.details.contains_key(d) => {
+                    add(s, Some(d), "Detail ohne Annotation")
+                }
+                None if a.label.trim().is_empty() => {
+                    add(s, None, "Übersichtspfeil ohne Detail und Text")
+                }
+                _ => {}
+            }
+        }
+        for (f, d) in &surf.details {
+            if surf.detail_number(f).is_none() {
+                add(s, Some(f), "Detail ohne Übersichtspfeil");
+            }
+            if d.arrows.iter().any(|a| a.label.trim().is_empty()) {
+                add(s, Some(f), "Pfeil ohne Text");
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oa(id: &str, detail: Option<&str>) -> OverviewArrow {
+        OverviewArrow {
+            id: id.into(),
+            from: [0., 0.],
+            to: [1., 1.],
+            detail: detail.map(Into::into),
+            label: String::new(),
+        }
+    }
+    fn da(id: &str, label: &str) -> DetailArrow {
+        DetailArrow {
+            id: id.into(),
+            from: [0., 0.],
+            to: [1., 1.],
+            label: label.into(),
+        }
+    }
+    fn surface() -> Surface {
+        let mut details = BTreeMap::new();
+        details.insert(
+            "b.jpg".into(),
+            Detail {
+                arrows: vec![da("x", "Riss"), da("y", "Fleck")],
+                note: String::new(),
+            },
+        );
+        details.insert("a.jpg".into(), Detail::default());
+        Surface {
+            overview: Some(Overview {
+                file: "o.jpg".into(),
+                arrows: vec![oa("1", Some("a.jpg")), oa("2", Some("b.jpg"))],
+            }),
+            details,
+        }
+    }
+
+    #[test]
+    fn numbering_derives_from_arrow_order() {
+        let mut s = surface();
+        assert_eq!(s.detail_number("b.jpg"), Some(2));
+        assert_eq!(s.detail_arrow_numbers("b.jpg"), ["2.1", "2.2"]);
+        s.overview.as_mut().unwrap().arrows.remove(0); // delete arrow 1 -> renumber
+        assert_eq!(s.detail_number("b.jpg"), Some(1));
+        assert_eq!(s.detail_arrow_numbers("b.jpg"), ["1.1", "1.2"]);
+        assert_eq!(s.detail_number("a.jpg"), None);
+    }
+
+    #[test]
+    fn names_are_whitelisted() {
+        for bad in ["", "..", "a/b", "a\\b", ".hidden", "a..b", "a\nb"] {
+            assert!(!valid_name(bad), "{bad:?}");
+        }
+        assert!(valid_name("R01_Flur") && valid_name("IMG_4711.jpg"));
+        assert!(valid_surface("W4") && !valid_surface("W5"));
+        assert_eq!(default_name("R01_Flur"), "Flur");
+    }
+
+    #[test]
+    fn validation_reports_problems() {
+        let mut s = surface();
+        s.details
+            .get_mut("b.jpg")
+            .unwrap()
+            .arrows
+            .push(da("z", " "));
+        s.details.insert("c.jpg".into(), Detail::default());
+        let mut room = Room::new("Flur");
+        room.surfaces.insert("W1".into(), s);
+        let files = BTreeMap::from([(
+            "W1".to_string(),
+            vec!["o.jpg".to_string(), "a.jpg".to_string()],
+        )]);
+        let probs: Vec<_> = validate(&room, &files)
+            .into_iter()
+            .map(|i| (i.file.unwrap_or_default(), i.problem))
+            .collect();
+        assert!(probs.contains(&("b.jpg".into(), "Datei fehlt".into())));
+        assert!(probs.contains(&("b.jpg".into(), "Pfeil ohne Text".into())));
+        assert!(probs.contains(&("c.jpg".into(), "Detail ohne Übersichtspfeil".into())));
+    }
+}
