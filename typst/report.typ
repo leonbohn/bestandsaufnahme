@@ -23,7 +23,8 @@
   let h = w / aspect
   box(width: w, height: h, clip: true, {
     image(img.image, width: w, height: h)
-    for a in arrows {
+    // arrows of a replaced photo whose position is not set yet are not drawn
+    for a in arrows.filter(a => not a.stale) {
       let x1 = a.from.at(0) * w
       let y1 = a.from.at(1) * h
       let x2 = a.to.at(0) * w
@@ -78,7 +79,7 @@
 
 #for room in data.rooms [
   #pagebreak(weak: true)
-  #heading(level: 1)[#room.id #sym.dash.en #room.name#if room.floor != "" [ (#room.floor)]]
+  #heading(level: 1)[#room.id #sym.dash.en #room.name#if room.floor != "" [ (#room.floor)]#if room.axes != "" [ · #room.axes]]
   #if room.note != "" [#note-box(room.note)]
 
   #for s in room.surfaces [
@@ -97,7 +98,7 @@
       #v(2mm)
       #align(center, annotated(o, o.arrows, 180mm, 160mm))
       #v(3mm)
-      #legend(o.arrows.map(a => (a.no, [#multi(a.text)#if a.target != "" and a.text != "" [ – ]#target(a)])))
+      #legend(o.arrows.map(a => (a.no, [#multi(a.text)#if a.stale [ #text(fill: red)[(Position noch offen)]]#if a.target != "" and a.text != "" [ – ]#target(a)])))
     ]
 
     #for d in s.details [
@@ -106,7 +107,7 @@
       #v(2mm)
       #align(center, annotated(d, d.arrows, 180mm, 160mm))
       #v(3mm)
-      #legend(d.arrows.map(a => (a.no, multi(a.text))))
+      #legend(d.arrows.map(a => (a.no, [#multi(a.text)#if a.stale [ #text(fill: red)[(Position noch offen)]]])))
       #if d.note != "" [#v(3mm) #note-box(d.note)]
     ]
   ]

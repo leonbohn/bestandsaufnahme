@@ -61,7 +61,9 @@ impl IntoResponse for Error {
 struct RoomInfo {
     id: String,
     name: String,
-    surfaces_with_overview: usize,
+    floor: String,
+    axes: String,
+    surfaces_done: usize,
     surfaces_missing: usize,
     surfaces_disabled: usize,
     issues: usize,
@@ -90,10 +92,14 @@ async fn rooms(State(s): State<App>) -> Result<Json<Vec<RoomInfo>>, Error> {
             .map(|id| {
                 let room = s.store.load(&id)?;
                 let issues = validate(&room, &s.store.files(&id)?).len();
-                let surfaces_with_overview = room
+                let surfaces_done = room
                     .surfaces
                     .values()
-                    .filter(|x| !x.disabled && !x.overviews.is_empty())
+                    .filter(|x| {
+                        !x.disabled
+                            && !x.missing
+                            && (!x.overviews.is_empty() || (x.no_overview && !x.details.is_empty()))
+                    })
                     .count();
                 let surfaces_missing = room
                     .surfaces
@@ -104,9 +110,15 @@ async fn rooms(State(s): State<App>) -> Result<Json<Vec<RoomInfo>>, Error> {
                 Ok(RoomInfo {
                     surfaces_missing,
                     surfaces_disabled,
+                    axes: room
+                        .axes
+                        .as_ref()
+                        .map(domain::Axes::label)
+                        .unwrap_or_default(),
+                    floor: room.floor,
                     name: room.name,
                     id,
-                    surfaces_with_overview,
+                    surfaces_done,
                     issues,
                 })
             })
@@ -166,6 +178,17 @@ async fn img(
         .into_response())
 }
 
+async fn get_config(State(s): State<App>) -> Result<Json<store::Config>, Error> {
+    blocking(move || s.store.config().map(Json)).await
+}
+
+async fn put_config(
+    State(s): State<App>,
+    Json(c): Json<store::Config>,
+) -> Result<Json<store::Config>, Error> {
+    blocking(move || s.store.set_config(c).map(Json)).await
+}
+
 fn if_match(h: &HeaderMap) -> Result<u64, Error> {
     h.get("if-match")
         .and_then(|v| v.to_str().ok())
@@ -217,6 +240,43 @@ async fn delete_photo(
             .map(Json)
     })
     .await
+}
+
+/// Multipart with one file; its file name becomes the new photo's name.
+async fn replace_photo(
+    State(s): State<App>,
+    Path((id, surface, file)): Path<(String, String, String)>,
+    h: HeaderMap,
+    mut mp: Multipart,
+) -> Result<Json<Room>, Error> {
+    use tokio::io::AsyncWriteExt;
+    let expected = if_match(&h)?;
+    let bad = |_| Error::BadName;
+    let mut field = mp.next_field().await.map_err(bad)?.ok_or(Error::BadName)?;
+    let new_name = field.file_name().ok_or(Error::BadName)?.to_string();
+    if !valid_name(&new_name) || !is_image(&new_name) {
+        return Err(Error::BadName);
+    }
+    let dir = s.store.upload_dir(&id, &surface)?;
+    let tmp = dir.join(format!(".{new_name}.replace.part"));
+    let written: Result<(), Error> = async {
+        let mut f = tokio::fs::File::create(&tmp).await?;
+        while let Some(chunk) = field.chunk().await.map_err(bad)? {
+            f.write_all(&chunk).await?;
+        }
+        Ok(f.sync_all().await?)
+    }
+    .await;
+    let result = match written {
+        Ok(()) => {
+            let (store, tmp2, name) = (s.store.clone(), tmp.clone(), new_name.clone());
+            blocking(move || store.replace_photo(&id, expected, &surface, &file, &tmp2, &name))
+                .await
+        }
+        Err(e) => Err(e),
+    };
+    let _ = tokio::fs::remove_file(&tmp).await; // gone already after a successful same-name swap
+    result.map(Json)
 }
 
 async fn delete_room(State(s): State<App>, Path(id): Path<String>) -> Result<StatusCode, Error> {
@@ -392,7 +452,12 @@ fn router(s: App) -> Router {
             "/api/rooms/{room}/photos/{surface}/{file}",
             axum::routing::delete(delete_photo),
         )
+        .route(
+            "/api/rooms/{room}/photos/{surface}/{file}/replace",
+            post(replace_photo).layer(DefaultBodyLimit::disable()),
+        )
         .route("/api/validate", get(issues))
+        .route("/api/config", get(get_config).put(put_config))
         .route("/api/export", post(start_export).get(export_list))
         .route("/api/export/{job}", get(export_status))
         .route("/api/export/{job}/file", get(export_file))

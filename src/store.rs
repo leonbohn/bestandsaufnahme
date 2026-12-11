@@ -20,6 +20,22 @@ pub enum Error {
     Json(#[from] serde_json::Error),
 }
 
+/// Axes of the building plan: vertical ones are 1..=numbers, horizontal ones A.. (`letters` many).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Config {
+    pub numbers: u32,
+    pub letters: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            numbers: 10,
+            letters: 6,
+        }
+    }
+}
+
 pub struct Store {
     dir: PathBuf,
     // shortcut: one global write lock instead of per room, fine for a single user; split if it ever contends.
@@ -32,6 +48,30 @@ impl Store {
             dir,
             write: Mutex::new(()),
         }
+    }
+
+    /// Building-wide settings (how many axes the plan has); defaults until first saved.
+    pub fn config(&self) -> Result<Config, Error> {
+        match fs::read(self.dir.join("config.json")) {
+            Ok(b) => Ok(serde_json::from_slice(&b)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn set_config(&self, c: Config) -> Result<Config, Error> {
+        if !(1..=99).contains(&c.numbers) || !(1..=26).contains(&c.letters) {
+            return Err(Error::BadName);
+        }
+        let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        fs::create_dir_all(&self.dir)?;
+        let path = self.dir.join("config.json");
+        let tmp = path.with_extension("json.tmp");
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&serde_json::to_vec_pretty(&c)?)?;
+        f.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        Ok(c)
     }
 
     pub fn dir(&self) -> &std::path::Path {
@@ -102,6 +142,13 @@ impl Store {
                 return Err(Error::NotFound);
             }
             move_file(&src, &base.join(to).join(file))?;
+            if room.take_poor(from, file) {
+                room.surfaces
+                    .entry(to.into())
+                    .or_default()
+                    .poor
+                    .insert(file.into());
+            }
             if let Some(d) = room.detach_photo(from, file) {
                 room.surfaces
                     .entry(to.into())
@@ -110,6 +157,48 @@ impl Store {
                     .entry(file.into())
                     .or_insert(d);
             }
+            Ok(())
+        })
+    }
+
+    /// Replace a photo by the uploaded file `tmp` (named `new_name`). The old original goes to the
+    /// trash, annotations stay and follow the new name, the poor mark ends. Never loses a file:
+    /// the old content is in the trash before anything gets replaced.
+    pub fn replace_photo(
+        &self,
+        id: &str,
+        expected: u64,
+        surface: &str,
+        old: &str,
+        tmp: &std::path::Path,
+        new_name: &str,
+    ) -> Result<Room, Error> {
+        if !valid_surface(surface) || !valid_name(old) || !valid_name(new_name) {
+            return Err(Error::BadName);
+        }
+        self.update(id, expected, |room| {
+            let dir = self.dir.join("originals").join(id).join(surface);
+            let old_path = dir.join(old);
+            if !old_path.is_file() {
+                return Err(Error::NotFound);
+            }
+            let trashed = self.trash().join(id).join(surface).join(old);
+            let dst = dir.join(new_name);
+            if new_name == old {
+                // keep the old inode in the trash via a hard link, then swap the directory entry
+                fs::create_dir_all(trashed.parent().unwrap())?;
+                fs::hard_link(&old_path, &trashed)?;
+                fs::rename(tmp, &dst)?;
+            } else {
+                match fs::hard_link(tmp, &dst) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err(Error::Exists);
+                    }
+                    r => r?,
+                }
+                move_file(&old_path, &trashed)?;
+            }
+            room.rename_photo(surface, old, new_name);
             Ok(())
         })
     }
@@ -131,6 +220,7 @@ impl Store {
                 return Err(Error::NotFound);
             }
             move_file(&src, &self.trash().join(id).join(surface).join(file))?;
+            room.take_poor(surface, file);
             room.detach_photo(surface, file);
             Ok(())
         })
@@ -277,6 +367,34 @@ mod tests {
     }
 
     #[test]
+    fn config_has_defaults_validates_and_persists() {
+        let (_t, s) = setup();
+        assert_eq!(s.config().unwrap(), Config::default());
+        let c = s
+            .set_config(Config {
+                numbers: 12,
+                letters: 8,
+            })
+            .unwrap();
+        assert_eq!(s.config().unwrap(), c);
+        assert!(matches!(
+            s.set_config(Config {
+                numbers: 0,
+                letters: 8
+            }),
+            Err(Error::BadName)
+        ));
+        assert!(matches!(
+            s.set_config(Config {
+                numbers: 5,
+                letters: 27
+            }),
+            Err(Error::BadName)
+        ));
+        assert_eq!(s.config().unwrap().numbers, 12);
+    }
+
+    #[test]
     fn lists_and_loads_default() {
         let (_t, s) = setup();
         assert_eq!(s.list_rooms().unwrap(), ["R01_Flur"]);
@@ -320,6 +438,7 @@ mod tests {
         let mut r = s.load("R01_Flur").unwrap();
         let sf = r.surfaces.entry("W1".into()).or_default();
         let arrow = DetailArrow {
+            stale: false,
             id: "x".into(),
             from: [0., 0.],
             to: [1., 1.],
@@ -376,6 +495,63 @@ mod tests {
             b"other"
         );
         assert!(t.path().join("originals/R01_Flur/W1/a.jpg").exists());
+    }
+
+    #[test]
+    fn replace_photo_swaps_file_and_keeps_annotations() {
+        let (t, s) = setup();
+        let mut r = room_with_photo(&s);
+        r.surfaces
+            .get_mut("W1")
+            .unwrap()
+            .poor
+            .insert("a.jpg".into());
+        let r = s.save("R01_Flur", r.revision, r).unwrap();
+        let dir = t.path().join("originals/R01_Flur/W1");
+
+        // different name
+        let up = dir.join(".new.jpg.part");
+        fs::write(&up, b"fresh").unwrap();
+        let r2 = s
+            .replace_photo("R01_Flur", r.revision, "W1", "a.jpg", &up, "new.jpg")
+            .unwrap();
+        assert!(!dir.join("a.jpg").exists());
+        assert_eq!(fs::read(dir.join("new.jpg")).unwrap(), b"fresh");
+        assert_eq!(r2.surfaces["W1"].details["new.jpg"].arrows[0].label, "Riss");
+        assert!(r2.surfaces["W1"].poor.is_empty());
+        assert_eq!(
+            glob_files(&t.path().join("trash"))[0].file_name().unwrap(),
+            "a.jpg"
+        );
+
+        // same name: new content in place, the old content stays in the trash
+        let up2 = dir.join(".new.jpg.part2");
+        fs::write(&up2, b"third").unwrap();
+        s.replace_photo("R01_Flur", r2.revision, "W1", "new.jpg", &up2, "new.jpg")
+            .unwrap();
+        assert_eq!(fs::read(dir.join("new.jpg")).unwrap(), b"third");
+        let trashed: Vec<_> = glob_files(&t.path().join("trash"))
+            .iter()
+            .map(|p| fs::read(p).unwrap())
+            .collect();
+        assert!(trashed.contains(&b"x".to_vec()) && trashed.contains(&b"fresh".to_vec()));
+    }
+
+    #[test]
+    fn replace_photo_never_overwrites_another_photo() {
+        let (t, s) = setup();
+        let dir = t.path().join("originals/R01_Flur/W1");
+        fs::write(dir.join("other.jpg"), b"keep me").unwrap();
+        let up = dir.join(".other.jpg.part");
+        fs::write(&up, b"new").unwrap();
+        let err = s.replace_photo("R01_Flur", 0, "W1", "a.jpg", &up, "other.jpg");
+        assert!(matches!(err, Err(Error::Exists)));
+        assert_eq!(fs::read(dir.join("other.jpg")).unwrap(), b"keep me");
+        assert!(dir.join("a.jpg").exists());
+        assert!(matches!(
+            s.replace_photo("R01_Flur", 5, "W1", "a.jpg", &up, "n.jpg"),
+            Err(Error::Conflict(_))
+        ));
     }
 
     #[test]

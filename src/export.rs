@@ -325,7 +325,7 @@ pub async fn build_report(
                         .and_then(|d| sf.detail_number(d))
                         .map_or(String::new(), |d| format!("Detail {d}"));
                     let target_id = detail.and_then(|d| page_ids.get(d));
-                    arrows.push(json!({ "no": no.to_string(), "from": a.from, "to": a.to, "text": a.label, "target": target, "target_id": target_id }));
+                    arrows.push(json!({ "no": no.to_string(), "from": a.from, "to": a.to, "text": a.label, "target": target, "target_id": target_id, "stale": a.stale }));
                 }
                 p["arrows"] = Value::Array(arrows);
                 overviews.push(p);
@@ -335,7 +335,7 @@ pub async fn build_report(
                 let label = dno.map_or("?".to_string(), |x| x.to_string());
                 let mut p = photo(cache, work, &mut n, id, key, file).await?;
                 let arrows: Vec<_> = d.arrows.iter().enumerate()
-                    .map(|(i, a)| json!({ "no": format!("{label}.{}", i + 1), "from": a.from, "to": a.to, "text": a.label }))
+                    .map(|(i, a)| json!({ "no": format!("{label}.{}", i + 1), "from": a.from, "to": a.to, "text": a.label, "stale": a.stale }))
                     .collect();
                 p["no"] = label.into();
                 p["note"] = d.note.clone().into();
@@ -345,7 +345,7 @@ pub async fn build_report(
             }
             surfaces.push(json!({ "key": key, "title": surface_title(key), "missing": sf.missing, "note": sf.note, "overviews": overviews, "details": dv }));
         }
-        rooms.push(json!({ "id": id, "name": room.name, "floor": room.floor, "note": room.note, "surfaces": surfaces }));
+        rooms.push(json!({ "id": id, "name": room.name, "floor": room.floor, "axes": room.axes.as_ref().map(crate::domain::Axes::label).unwrap_or_default(), "note": room.note, "surfaces": surfaces }));
     }
     let subtitle = match ids {
         [one] => one.clone(),
@@ -393,6 +393,7 @@ mod tests {
         let cache = Arc::new(Cache::new(t.path(), 2000, 3000));
         let mut room = store.load("R01_Flur").unwrap();
         let oa = OverviewArrow {
+            stale: false,
             id: "a".into(),
             from: [0.2, 0.3],
             to: [0.5, 0.6],
@@ -400,6 +401,7 @@ mod tests {
             label: String::new(),
         };
         let da = DetailArrow {
+            stale: false,
             id: "b".into(),
             from: [0.4, 0.4],
             to: [0.7, 0.2],
@@ -438,6 +440,34 @@ mod tests {
                 ..Default::default()
             },
         );
+        // a beam: no overview needed, the detail photo just gets the next number
+        jpg(&room_dir.join("W3").join("p.jpg"));
+        let beam = DetailArrow {
+            stale: true,
+            id: "z".into(),
+            from: [0.3, 0.3],
+            to: [0.6, 0.6],
+            label: "Unterzug".into(),
+        };
+        room.surfaces.insert(
+            "W3".into(),
+            Surface {
+                no_overview: true,
+                details: [(
+                    "p.jpg".to_string(),
+                    Detail {
+                        arrows: vec![beam],
+                        note: String::new(),
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            },
+        );
+        room.axes = Some(crate::domain::Axes {
+            num: Some([1, 2]),
+            letter: Some(['A', 'C']),
+        });
         store.save("R01_Flur", 0, room).unwrap();
 
         let report = build_report(&store, &cache, &["R01_Flur".into()], &{
@@ -454,14 +484,20 @@ mod tests {
             w1["overviews"][0]["arrows"][0]["target_id"],
             w1["details"][0]["id"]
         );
+        assert_eq!(report["rooms"][0]["axes"], "1-2 x A-C");
         assert_eq!(report["rooms"][0]["surfaces"][1]["missing"], true);
+        assert_eq!(report["rooms"][0]["surfaces"][2]["details"][0]["no"], "1");
+        assert_eq!(
+            report["rooms"][0]["surfaces"][2]["details"][0]["arrows"][0]["no"],
+            "1.1"
+        );
         assert_eq!(
             report["rooms"][0]["surfaces"][1]["note"],
             "Hier steht\nein Kommentar"
         );
         assert_eq!(
             report["rooms"][0]["surfaces"].as_array().unwrap().len(),
-            2,
+            3,
             "disabled surface B is left out"
         );
 

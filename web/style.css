@@ -91,3 +91,24 @@ button.danger { color: #b30; }
   #side { width: auto; border-left: 0; border-top: 1px solid #ccc; }
   #notes { flex-direction: column; }
 }
+.todo details { margin: 4px 0; background: #fff; border: 1px solid #ddd; border-radius: 4px; padding: 6px 10px; }
+.todo summary { cursor: pointer; }
+.todo-surface { margin: 6px 0 0 8px; }
+.todo ul { margin: 2px 0 6px 18px; padding: 0; }
+.todo li { margin: 3px 0; }
+.ok { color: #2a7a2a; }
+.thumb.poor { border-color: #d80; }
+.thumb .badge.warn { top: auto; bottom: 2px; background: #fc0; border-color: #a60; }
+.poor-toggle { margin-left: 8px; color: #a50; }
+.replace-zone { flex-basis: 100%; border: 2px dashed #d80; background: #fff7e8; border-radius: 6px; padding: 14px; text-align: center; }
+.replace-zone.drop { background: #ffe9c2; outline: none; }
+.replace-hint { background: #fff3cd; border: 2px solid #d80; border-radius: 6px; padding: 8px 12px; margin-bottom: 6px; }
+.arrow.stale { border-style: dashed; border-color: #d80; background: #fff9ec; }
+.arrow.stale.next { border-style: solid; border-width: 2px; background: #ffe9c2; }
+.stale-mark { color: #c60; }
+@media (max-width: 800px) { #hint { order: -2; } }
+.thumb .badge.ov-badge { background: #e6f4e6; border-color: #2a2; font-size: 12px; white-space: nowrap; }
+.thumb.drop-before { box-shadow: 0 -4px 0 #05c; }
+.thumb.drop-after { box-shadow: 0 4px 0 #05c; }
+#axes select { padding: 2px; }
+@media (max-width: 800px) { .thumb .badge.ov-badge { font-size: 11px; } #axes { flex-basis: 100%; } }

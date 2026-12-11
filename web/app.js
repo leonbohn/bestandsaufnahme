@@ -28,16 +28,36 @@ let dim = { w: 1, h: 1 };
 let drag = null;
 
 const surf = () => st.room.surfaces[st.surface];
+const isPoor = (f) => !!surf()?.poor?.includes(f);
 const ovs = () => surf()?.overviews ?? [];
 const ovCur = () => ovs().find((o) => o.file === st.file);
 const isOv = () => !!ovCur();
-const imgs = () => st.images[st.surface] ?? [];
+// Display order of the photos: overviews first (in numbering order), then the rest as wished
+// (`order`), then by name. The server uses the same rule to number free details.
+const orderRank = (sf, f) => { const i = (sf?.order ?? []).indexOf(f); return i < 0 ? Infinity : i; };
+const byOrder = (sf) => (a, b) => (orderRank(sf, a) === orderRank(sf, b) ? (a < b ? -1 : 1) : orderRank(sf, a) < orderRank(sf, b) ? -1 : 1);
+const imgs = () => {
+  const list = st.images[st.surface] ?? [];
+  const sf = surf();
+  const ovFiles = (sf?.overviews ?? []).map((o) => o.file);
+  const first = ovFiles.map((f) => list.find((i) => i.file === f)).filter(Boolean);
+  const rest = list.filter((i) => !ovFiles.includes(i.file)).sort((a, b) => byOrder(sf)(a.file, b.file));
+  return [...first, ...rest];
+};
+const isOvFile = (f) => ovs().some((o) => o.file === f);
 const curImg = () => imgs().find((i) => i.file === st.file);
-const ensureSurf = () => (st.room.surfaces[st.surface] ??= { overviews: [], details: {}, missing: false, disabled: false, note: '' });
+const ensureSurf = () => (st.room.surfaces[st.surface] ??= { overviews: [], details: {}, missing: false, disabled: false, no_overview: false, poor: [], note: '' });
 // Numbers continue across a surface's overviews, in overview order.
+// Same rule as `Surface::detail_number` on the server.
 const detailNo = (sf, file) => {
-  const i = (sf?.overviews ?? []).flatMap((o) => o.arrows).findIndex((a) => a.detail === file);
-  return i >= 0 ? i + 1 : null;
+  const arrows = (sf?.overviews ?? []).flatMap((o) => o.arrows);
+  const i = arrows.findIndex((a) => a.detail === file);
+  if (i >= 0) return i + 1;
+  if (sf?.no_overview && sf.details?.[file]) {
+    const free = Object.keys(sf.details).filter((f) => !arrows.some((a) => a.detail === f)).sort(byOrder(sf));
+    return arrows.length + free.indexOf(file) + 1;
+  }
+  return null;
 };
 const ovOffset = () => {
   let n = 0;
@@ -149,7 +169,7 @@ function droppedFiles(dt) {
 }
 function acceptFiles(el, onFiles) {
   el.addEventListener('dragover', (e) => {
-    if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); el.classList.add('drop'); }
+    if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); e.stopPropagation(); el.classList.add('drop'); }
   });
   el.addEventListener('dragleave', () => el.classList.remove('drop'));
   el.addEventListener('drop', async (e) => {
@@ -189,10 +209,11 @@ async function showList(msg = '') {
   st = null;
   const app = $('#app');
   app.replaceChildren(h('div', { class: 'page' }, h('p', {}, 'Lade…')));
-  const [rooms, issues, exports] = await Promise.all([
+  const [rooms, issues, exports, config] = await Promise.all([
     fetch('/api/rooms').then((r) => r.json()),
     fetch('/api/validate').then((r) => r.json()),
     fetch('/api/export').then((r) => r.json()),
+    fetch('/api/config').then((r) => r.json()),
   ]);
   const status = h('p', { class: 'muted' }, msg);
   // "R01_Flur/W1/IMG.jpg" uploads into room R01_Flur; anything else is ignored
@@ -218,19 +239,19 @@ async function showList(msg = '') {
       ' ', h('span', { class: 'muted' }, 'Danach fügst du die Fotos pro Fläche per Drag & Drop hinzu.')),
     h('p', {}, h('b', {}, 'Fertigen Raumordner hochladen: '), input,
       h('br'), h('span', { class: 'muted' }, 'Oder Ordner auf diese Seite ziehen. Unterordner W1–W4, D, B; der Ordnername wird zur Raum-ID. Vorhandene Dateien werden übersprungen.')),
+    axesConfig(config),
     status,
+    todoSection(rooms, issues),
+    h('h2', {}, 'Räume'),
     h('table', {},
-      h('tr', {}, h('th', {}, 'Raum'), h('th', {}, 'Flächen mit Übersicht'), h('th', {}, 'Probleme'), h('th', {})),
+      h('tr', {}, h('th', {}, 'Raum'), h('th', {}, 'Flächen dokumentiert'), h('th', {}, 'Offen'), h('th', {})),
       rooms.map((r) => {
         const iss = issues[r.id] ?? [];
         return h('tr', {},
-          h('td', {}, h('a', { href: '#/r/' + enc(r.id) }, r.id), ' ', h('span', { class: 'muted' }, r.name)),
-          h('td', {}, `${r.surfaces_with_overview} / ${6 - r.surfaces_missing - r.surfaces_disabled}`,
+          h('td', {}, h('a', { href: '#/r/' + enc(r.id) }, r.id), ' ', h('span', { class: 'muted' }, [r.name, r.floor, r.axes].filter(Boolean).join(' · '))),
+          h('td', {}, `${r.surfaces_done} / ${6 - r.surfaces_missing - r.surfaces_disabled}`,
             r.surfaces_missing || r.surfaces_disabled ? h('span', { class: 'muted' }, ` (${[r.surfaces_missing && r.surfaces_missing + ' fehlend', r.surfaces_disabled && r.surfaces_disabled + ' aus'].filter(Boolean).join(', ')})`) : null),
-          h('td', {}, iss.length
-            ? h('details', {}, h('summary', { class: 'bad' }, `${iss.length} Probleme`),
-              iss.map((i) => h('div', {}, `${i.surface}${i.file ? ' / ' + i.file : ''}: ${i.problem}`)))
-            : h('span', { class: 'muted' }, '–')),
+          h('td', {}, iss.length ? h('span', { class: 'bad' }, `${iss.length} offen`) : h('span', { class: 'ok' }, '✓ fertig')),
           h('td', {}, h('button', { onclick: () => exportPdf([r.id], status) }, 'PDF'), ' ', h('button', { class: 'danger', onclick: () => deleteRoom(r.id) }, 'Löschen')));
       })),
     rooms.length ? null : h('p', { class: 'muted' }, 'Noch keine Räume.'),
@@ -244,6 +265,37 @@ async function showList(msg = '') {
         h('td', {}, h('a', { href: `/api/export/${x.id}/file` }, 'Herunterladen'))))) : h('p', { class: 'muted' }, 'Noch keine Exporte.'));
   acceptFiles(page, uploadFolders);
   app.replaceChildren(page);
+}
+
+// Building-wide: how many axes the plan has. Numbers always start at 1, letters at A.
+function axesConfig(cfg) {
+  const msg = h('span', { class: 'muted' });
+  const nums = h('input', { type: 'number', min: 1, max: 99, value: cfg.numbers, style: 'width: 4.5em', onchange: save });
+  const lets = h('select', { onchange: save },
+    Array.from({ length: 26 }, (_, i) => h('option', { value: i + 1, selected: i + 1 === cfg.letters }, String.fromCharCode(65 + i))));
+  async function save() {
+    const r = await fetch('/api/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ numbers: +nums.value, letters: +lets.value }) });
+    msg.textContent = r.ok ? 'gespeichert' : 'ungültig (1–99 Zahlen, A–Z)';
+  }
+  return h('p', {}, h('b', {}, 'Gebäudeachsen: '), 'senkrecht 1 bis ', nums, ' · waagerecht A bis ', lets, ' ', msg,
+    h('br'), h('span', { class: 'muted' }, 'Aus diesen Achsen wählst du pro Raum die begrenzenden (z. B. 1-2 x A-C).'));
+}
+
+// What is still open, per room and surface; every entry links to the place that needs work.
+function todoSection(rooms, issues) {
+  const open = rooms.filter((r) => issues[r.id]?.length);
+  const total = open.reduce((n, r) => n + issues[r.id].length, 0);
+  const link = (id, i) => '#/r/' + enc(id) + '/' + enc(i.surface) + (i.file ? '/' + enc(i.file) : '');
+  return h('div', { class: 'todo' },
+    h('h2', {}, total ? `Offene Punkte (${total} in ${open.length} ${open.length === 1 ? 'Raum' : 'Räumen'})` : 'Offene Punkte'),
+    total ? open.map((r) => {
+      const bySurface = {};
+      for (const i of issues[r.id]) (bySurface[i.surface] ??= []).push(i);
+      return h('details', {},
+        h('summary', {}, h('b', {}, r.id), ' ', h('span', { class: 'muted' }, r.name), h('span', { class: 'bad' }, `  ${issues[r.id].length} offen`)),
+        Object.entries(bySurface).map(([s, list]) => h('div', { class: 'todo-surface' }, h('b', {}, s),
+          h('ul', {}, list.map((i) => h('li', {}, h('a', { href: link(r.id, i) }, i.problem), i.file ? h('span', { class: 'muted' }, ` – ${i.file}`) : null))))));
+    }) : h('p', { class: 'ok' }, rooms.length ? 'Alles erledigt.' : 'Noch keine Räume.'));
 }
 
 async function newRoom(rooms) {
@@ -280,11 +332,11 @@ async function deleteRoom(id) {
 
 /* ---------- room page ---------- */
 async function openRoom(id, surface, file) {
-  const r = await fetch('/api/rooms/' + enc(id));
+  const [r, cfg] = await Promise.all([fetch('/api/rooms/' + enc(id)), fetch('/api/config')]);
   if (!r.ok) { alert('Raum nicht ladbar: ' + (await r.text())); location.hash = ''; return; }
   const d = await r.json();
   st = { id, room: d.room, images: d.images, surface: SURFACES.includes(surface) ? surface : 'W1', file: file || null,
-    sel: null, open: {}, dirty: false, saving: false, conflict: false };
+    config: await cfg.json(), sel: null, open: {}, dirty: false, saving: false, conflict: false };
   if (!curImg()) st.file = ovs()[0]?.file ?? imgs()[0]?.file ?? null;
   $('#app').replaceChildren(
     h('div', { id: 'room' },
@@ -293,19 +345,53 @@ async function openRoom(id, surface, file) {
         h('b', {}, id),
         h('input', { value: st.room.name, placeholder: 'Name', oninput: (e) => { st.room.name = e.target.value; touch(); } }),
         h('input', { value: st.room.floor, placeholder: 'Geschoss', size: 6, oninput: (e) => { st.room.floor = e.target.value; touch(); } }),
+        h('span', { id: 'axes' }),
         h('button', { onclick: async () => { if (await flush()) exportPdf([st.id], $('#upmsg')); } }, 'PDF'),
         h('span', { id: 'upmsg', class: 'muted' }),
         h('span', { id: 'status' }, 'gespeichert')),
       h('div', { id: 'tabs' }),
       h('div', { id: 'main' }, h('div', { id: 'thumbs' }),
-        h('div', { id: 'stage' }, h('div', { id: 'bar' }), h('div', { id: 'canvas' })),
+        h('div', { id: 'stage' }, h('div', { id: 'bar' }), h('div', { id: 'hint' }), h('div', { id: 'canvas' })),
         h('div', { id: 'side' })),
       h('div', { id: 'notes' }),
       h('button', { id: 'fab', class: 'primary', title: 'Kamera', onclick: openCamera }, '📷')));
+  renderAxes();
   acceptFiles($('#stage'), (items) => uploadTo(st.surface, items));
   acceptFiles($('#thumbs'), (items) => uploadTo(st.surface, items));
   renderStage();
   renderAll();
+}
+
+// Axes of the building plan that bound the room, e.g. "1-2 x A-C". The choices come from the
+// building-wide setting on the start page (numbers from 1, letters from A).
+function renderAxes() {
+  const box = $('#axes');
+  const ax = st.room.axes ?? {};
+  const nums = Array.from({ length: st.config.numbers }, (_, i) => i + 1);
+  const letters = Array.from({ length: st.config.letters }, (_, i) => String.fromCharCode(65 + i));
+  const pick = (key, idx, list, title) => {
+    const cur = ax[key]?.[idx];
+    const items = cur != null && !list.includes(cur) ? [...list, cur] : list; // keep a value outside the current range visible
+    return h('select', { title, onchange: (e) => setAxis(key, idx, e.target.value) },
+      h('option', { value: '' }, '–'), items.map((v) => h('option', { value: v, selected: v === cur }, v)));
+  };
+  box.replaceChildren('Achsen ', pick('num', 0, nums, 'Senkrechte Achse von'), '–', pick('num', 1, nums, 'Senkrechte Achse bis'),
+    ' x ', pick('letter', 0, letters, 'Waagerechte Achse von'), '–', pick('letter', 1, letters, 'Waagerechte Achse bis'));
+}
+
+function setAxis(key, idx, raw) {
+  const ax = (st.room.axes ??= {});
+  if (raw === '') delete ax[key]; // clearing one end clears the range
+  else {
+    const v = key === 'num' ? +raw : raw;
+    const cur = ax[key] ?? [v, v];
+    cur[idx] = v;
+    if (cur[0] > cur[1]) cur[1 - idx] = v; // from <= to
+    ax[key] = cur;
+  }
+  if (!ax.num && !ax.letter) st.room.axes = null;
+  touch();
+  renderAxes();
 }
 
 async function uploadTo(surface, items) {
@@ -330,7 +416,7 @@ function go(surface, file) {
 }
 
 function renderAll() {
-  renderTabs(); renderThumbs(); renderBar(); renderSide(); renderSvg(); renderNotes();
+  renderTabs(); renderThumbs(); renderBar(); renderHint(); renderSide(); renderSvg(); renderNotes();
 }
 
 // Comment boxes at the bottom (room and current surface). The checkbox opens a box; unticking a
@@ -393,21 +479,79 @@ function renderTabs() {
   });
 }
 
+let dragPhoto = null; // file being dragged inside the thumbnail list
+const clearDropMarks = () => document.querySelectorAll('.thumb.drop-before, .thumb.drop-after').forEach((t) => t.classList.remove('drop-before', 'drop-after'));
+// In the vertical list the upper half means "before", in the horizontal strip (phone) the left half.
+const dropBefore = (e) => {
+  const r = e.currentTarget.getBoundingClientRect();
+  return getComputedStyle($('#thumbs')).display === 'flex' ? e.clientX < r.left + r.width / 2 : e.clientY < r.top + r.height / 2;
+};
+
+function reorderPhoto(file, target, before) {
+  const list = imgs().map((i) => i.file).filter((f) => !isOvFile(f) && f !== file);
+  let k = list.indexOf(target);
+  if (k < 0) return;
+  if (!before) k++;
+  list.splice(k, 0, file);
+  ensureSurf().order = list;
+  touch();
+  renderAll();
+}
+
+function shiftPhoto(d) {
+  const list = imgs().map((i) => i.file).filter((f) => !isOvFile(f));
+  const i = list.indexOf(st.file), k = i + d;
+  if (i < 0 || k < 0 || k >= list.length) return;
+  [list[i], list[k]] = [list[k], list[i]];
+  ensureSurf().order = list;
+  touch();
+  renderAll();
+}
+
 function renderThumbs() {
   const sf = surf();
   $('#thumbs').replaceChildren(...imgs().map((im) => {
     const oi = (sf?.overviews ?? []).findIndex((o) => o.file === im.file);
     const isO = oi >= 0;
     const no = detailNo(sf, im.file);
-    const cls = ['thumb', isO ? 'ov' : no ? 'det' : '', im.file === st.file ? 'cur' : ''].join(' ');
+    const cls = ['thumb', isO ? 'ov' : no ? 'det' : '', im.file === st.file ? 'cur' : '', isPoor(im.file) ? 'poor' : ''].join(' ');
     return h('div', {
       class: cls, title: im.file, draggable: 'true',
-      ondragstart: (e) => e.dataTransfer.setData('text/x-bea-photo', im.file),
+      ondragstart: (e) => { dragPhoto = im.file; e.dataTransfer.setData('text/x-bea-photo', im.file); },
+      ondragend: () => { dragPhoto = null; clearDropMarks(); },
+      ondragover: (e) => {
+        if (!dragPhoto || isO || isOvFile(dragPhoto) || dragPhoto === im.file) return; // overviews stay on top
+        e.preventDefault(); e.stopPropagation();
+        clearDropMarks();
+        e.currentTarget.classList.add(dropBefore(e) ? 'drop-before' : 'drop-after');
+      },
+      ondragleave: (e) => e.currentTarget.classList.remove('drop-before', 'drop-after'),
+      ondrop: (e) => {
+        if (!dragPhoto || isO || isOvFile(dragPhoto) || dragPhoto === im.file) return;
+        e.preventDefault(); e.stopPropagation();
+        const before = dropBefore(e), f = dragPhoto;
+        dragPhoto = null; clearDropMarks();
+        reorderPhoto(f, im.file, before);
+      },
       onclick: () => (isOv() && st.sel && !isO ? assign(im.file) : go(st.surface, im.file)),
       ondblclick: () => go(st.surface, im.file),
     }, h('img', { src: `/img/thumb/${im.thumb}.jpg`, loading: 'lazy', draggable: 'false' }),
-      isO ? h('span', { class: 'badge' }, 'Ü' + (ovs().length > 1 ? oi + 1 : '')) : no ? h('span', { class: 'badge' }, String(no)) : null);
+      isO ? h('span', { class: 'badge ov-badge' }, '🗺 Übersicht' + (ovs().length > 1 ? ' ' + (oi + 1) : '')) : no ? h('span', { class: 'badge' }, String(no)) : null,
+      isPoor(im.file) ? h('span', { class: 'badge warn', title: 'minderwertig' }, '⚠') : null);
   }));
+}
+
+// After a photo was replaced its arrows must be placed again, one after the other.
+function renderHint() {
+  const hint = $('#hint');
+  hint.replaceChildren();
+  const list = arrows();
+  const stale = list.filter((a) => a.stale);
+  if (!stale.length) return;
+  const next = stale[0], text = (next.label ?? '').split('\n')[0];
+  hint.append(h('div', { class: 'replace-hint' },
+    h('b', {}, `⚠ Foto ersetzt – noch ${stale.length === 1 ? '1 Pfeil' : stale.length + ' Pfeile'} neu setzen.`),
+    ` Als Nächstes: Pfeil ${numberOf(list.indexOf(next))}${text ? ` „${text}“` : ''}. Im Bild ziehen: Beginn = Nummer, Ende = Spitze. Neue Pfeile gehen erst danach.`));
 }
 
 function renderBar() {
@@ -425,11 +569,17 @@ function renderBar() {
       ` ${name} fehlt`),
     h('label', { class: 'missing-toggle', title: 'Fläche ist nicht relevant: nicht im PDF, nicht in der Prüfung und nicht in der Zählung' },
       h('input', { type: 'checkbox', checked: !!surf()?.disabled, onchange: (e) => { ensureSurf().disabled = e.target.checked; touch(); renderAll(); } }),
-      ' nicht im PDF'));
+      ' nicht im PDF'),
+    h('label', { class: 'missing-toggle', title: 'Z. B. ein Unterzug an der Grenze zu einem anderen Raum: Detailfotos genügen, die Details werden in der Reihenfolge der Fotos links nummeriert' },
+      h('input', { type: 'checkbox', checked: !!surf()?.no_overview, onchange: (e) => { ensureSurf().no_overview = e.target.checked; touch(); renderAll(); } }),
+      ' Übersicht nicht nötig'));
   if (surf()?.disabled) bar.append(h('span', { class: 'muted' }, 'Diese Fläche wird ausgelassen'));
   if (surf()?.missing && !surf()?.disabled) bar.append(h('span', { class: 'muted' }, 'Im PDF: „Keine Wand vorhanden (offene Raumzone)“'));
   if (!st.file) return;
   bar.append(h('b', {}, st.file));
+  bar.append(h('label', { class: 'poor-toggle', title: 'Foto ist zu schlecht: erscheint in den offenen Punkten, bis es ersetzt ist' },
+    h('input', { type: 'checkbox', checked: isPoor(st.file), onchange: (e) => setPoor(st.file, e.target.checked) }), ' minderwertig'));
+  if (isPoor(st.file)) bar.append(replaceZone(st.file));
   bar.append(h('span', { class: 'photo-actions' },
     h('select', {
       title: 'Foto in eine andere Fläche verschieben (oder Thumbnail auf einen Tab ziehen)',
@@ -445,9 +595,53 @@ function renderBar() {
   } else {
     const back = ovs().find((o) => o.arrows.some((a) => a.detail === st.file)) ?? ovs()[0];
     if (back) bar.append(h('button', { onclick: () => go(st.surface, back.file) }, '← Übersicht'));
+    const rest = imgs().filter((i) => !isOvFile(i.file)), pos = rest.findIndex((i) => i.file === st.file);
+    bar.append(h('button', { title: 'Foto in der Liste nach vorn (oder Thumbnails ziehen)', disabled: pos <= 0, onclick: () => shiftPhoto(-1) }, '◀'),
+      h('button', { title: 'Foto in der Liste nach hinten', disabled: pos < 0 || pos >= rest.length - 1, onclick: () => shiftPhoto(1) }, '▶'));
     bar.append(h('button', { onclick: addOverview }, 'Als Übersicht setzen'));
-    if (!detailNo(surf(), st.file)) bar.append(h('span', { class: 'bad' }, 'keinem Übersichtspfeil zugeordnet'));
+    if (!detailNo(surf(), st.file)) {
+      if (surf()?.no_overview) {
+        bar.append(h('button', { onclick: () => { ensureSurf().details[st.file] ??= { arrows: [], note: '' }; touch(); renderAll(); } }, 'Als Detail aufnehmen'));
+      } else bar.append(h('span', { class: 'bad' }, 'keinem Übersichtspfeil zugeordnet'));
+    }
   }
+}
+
+function setPoor(file, on) {
+  const sf = ensureSurf();
+  sf.poor ??= [];
+  const i = sf.poor.indexOf(file);
+  if (on && i < 0) sf.poor.push(file);
+  if (!on && i >= 0) sf.poor.splice(i, 1);
+  touch();
+  renderAll();
+}
+
+// Drop area to replace the selected (poor) photo; also a button for the phone.
+function replaceZone(file) {
+  const pick = h('input', { type: 'file', accept: 'image/jpeg,image/png', hidden: true,
+    onchange: (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) replacePhoto(file, f); } });
+  const zone = h('div', { class: 'replace-zone' }, pick,
+    h('span', {}, `Neues Foto hierher ziehen, ersetzt ${file}  `),
+    h('button', { onclick: () => pick.click() }, 'Datei wählen / aufnehmen'));
+  acceptFiles(zone, (items) => {
+    const imgs = items.filter((i) => isImage(i.f.name));
+    if (imgs.length !== 1) { alert('Bitte genau ein Foto (jpg/png) auf diese Fläche ziehen.'); return; }
+    replacePhoto(file, imgs[0].f);
+  });
+  return zone;
+}
+
+async function replacePhoto(file, newFile) {
+  if (!isImage(newFile.name)) { alert('Nur jpg- oder png-Fotos.'); return; }
+  if (!confirm(`„${file}“ durch „${newFile.name}“ ersetzen?\nDas alte Foto kommt in den Papierkorb (trash/). Pfeile und Texte bleiben erhalten, die Pfeile müssen aber neu gesetzt werden. Die Markierung „minderwertig“ entfällt.`)) return;
+  const fd = new FormData();
+  fd.append('file', newFile, newFile.name);
+  const ok = await serverChange(`/api/rooms/${enc(st.id)}/photos/${enc(st.surface)}/${enc(file)}/replace`, { method: 'POST', headers: {}, body: fd });
+  if (!ok) return;
+  go(st.surface, newFile.name);
+  const n = arrows().length;
+  if (n) alert(`Foto ersetzt.\n\nDie ${n === 1 ? 'Position des Pfeils' : 'Positionen der ' + n + ' Pfeile'} ${n === 1 ? 'passt' : 'passen'} höchstwahrscheinlich nicht mehr zum neuen Foto. ${n === 1 ? 'Der Pfeil' : 'Die Pfeile'} (Nummer und Text bleiben) müssen jetzt ${n === 1 ? '' : 'der Reihe nach '}neu gesetzt werden: im Bild ziehen, Beginn = Nummer, Ende = Spitze. Neue Pfeile sind erst danach möglich.`);
 }
 
 async function movePhoto(file, to) {
@@ -505,6 +699,7 @@ function renderSide() {
   side.replaceChildren();
   if (!st.file) return;
   const list = arrows();
+  const nextStale = list.find((a) => a.stale);
   side.append(h('h3', {}, isOv() ? 'Pfeile in der Übersicht' : 'Pfeile im Detailbild'));
   if (!list.length) side.append(h('p', { class: 'muted' }, 'Im Bild mit gedrückter Maustaste ziehen: Beginn = Nummer, Ende = Pfeilspitze.'));
   list.forEach((a, i) => {
@@ -513,9 +708,9 @@ function renderSide() {
       [l[i], l[i + d]] = [l[i + d], l[i]];
       touch(); renderAll();
     };
-    side.append(h('div', { class: 'arrow' + (a.id === st.sel ? ' sel' : ''), 'data-id': a.id, onclick: () => select(a.id) },
+    side.append(h('div', { class: 'arrow' + (a.id === st.sel ? ' sel' : '') + (a.stale ? ' stale' : '') + (a === nextStale ? ' next' : ''), 'data-id': a.id, onclick: () => select(a.id) },
       h('div', { class: 'row' },
-        h('span', { class: 'no' }, numberOf(i)),
+        h('span', { class: 'no' }, numberOf(i), a.stale ? h('span', { class: 'stale-mark', title: 'Position neu setzen' }, ' ↻') : null),
         h('textarea', {
           rows: 1, placeholder: (isOv() ? 'Text (falls ohne Detail)' : 'Beschreibung') + (coarse ? '' : ' · Umschalt+Enter = neue Zeile'),
           oninput: (e) => { a.label = e.target.value; autosize(e.target); touch(); },
@@ -571,6 +766,7 @@ function renderSvg() {
   const u = Math.max(dim.w, dim.h) / 300; // ~1 display px at 900 px wide
   const px = ([x, y]) => [x * dim.w, y * dim.h];
   arrows().forEach((a, i) => {
+    if (a.stale && a.id !== drag?.id) return; // position belongs to the old photo
     const sel = a.id === st.sel;
     const col = sel ? '#06f' : '#e00';
     const [x1, y1] = px(a.from), [x2, y2] = px(a.to);
@@ -604,6 +800,15 @@ function onDown(e) {
     const end = e.target.dataset.end;
     drag = end ? { id: g.dataset.id, end, moved: false } : null;
   } else {
+    const next = arrows().find((x) => x.stale);
+    if (next) { // after a replaced photo the arrows have to be set again, one after the other
+      next.from = p; next.to = p;
+      st.sel = next.id;
+      drag = { id: next.id, end: 'to', placing: true, moved: false };
+      renderSvg();
+      svg.setPointerCapture(e.pointerId);
+      return;
+    }
     const a = isOv() ? { id: rid(), from: p, to: p, detail: null, label: '' } : { id: rid(), from: p, to: p, label: '' };
     arrowsW().push(a);
     st.sel = a.id;
@@ -628,6 +833,11 @@ function onUp() {
   drag = null;
   const list = arrowsW();
   const a = list.find((x) => x.id === d.id);
+  if (d.placing) {
+    if (a && Math.hypot(a.to[0] - a.from[0], a.to[1] - a.from[1]) >= 0.01) { delete a.stale; touch(); } // too short: still open
+    renderAll();
+    return;
+  }
   if (d.created) {
     if (!a || Math.hypot(a.to[0] - a.from[0], a.to[1] - a.from[1]) < 0.01) {
       if (a) list.splice(list.indexOf(a), 1);

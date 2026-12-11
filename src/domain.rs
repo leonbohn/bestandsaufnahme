@@ -1,12 +1,39 @@
 //! Pure domain logic: data model, derived numbering, path whitelist. No axum, no I/O.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const SCHEMA: u32 = 2;
 
 pub const SURFACES: [&str; 6] = ["W1", "W2", "W3", "W4", "D", "B"];
 
 pub type Point = [f64; 2];
+
+/// The room is bounded by building axes: vertical ones numbered 1, 2, 3 …, horizontal ones lettered
+/// A, B, C …. Either range may be missing. Written as "1-2 x A-C".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Axes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter: Option<[char; 2]>,
+}
+
+impl Axes {
+    pub fn label(&self) -> String {
+        fn range<T: PartialEq + std::fmt::Display>(r: [T; 2]) -> String {
+            if r[0] == r[1] {
+                r[0].to_string()
+            } else {
+                format!("{}-{}", r[0], r[1])
+            }
+        }
+        [self.num.map(range), self.letter.map(range)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" x ")
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Room {
@@ -15,6 +42,8 @@ pub struct Room {
     pub name: String,
     #[serde(default)]
     pub floor: String,
+    #[serde(default)]
+    pub axes: Option<Axes>,
     #[serde(default)]
     pub note: String,
     #[serde(default)]
@@ -32,6 +61,17 @@ pub struct Surface {
     /// Not part of the documentation at all (e.g. irrelevant floor): not validated, not exported.
     #[serde(default)]
     pub disabled: bool,
+    /// No overview photo needed (e.g. a beam on the border to another room): detail photos
+    /// without an overview arrow are numbered after the referenced ones, in file name order.
+    #[serde(default)]
+    pub no_overview: bool,
+    /// Wanted order of the photos (file names); overviews always come first, files not listed
+    /// follow in name order. Also decides the numbering of details on `no_overview` surfaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+    /// Photos marked as poor quality ("minderwertig"): listed as open until replaced.
+    #[serde(default)]
+    pub poor: BTreeSet<String>,
     /// Free text for the PDF, shown under the surface heading.
     #[serde(default)]
     pub note: String,
@@ -57,6 +97,9 @@ pub struct OverviewArrow {
     pub detail: Option<String>,
     #[serde(default)]
     pub label: String,
+    /// The photo was replaced: the position belongs to the old picture and has to be set again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -74,6 +117,9 @@ pub struct DetailArrow {
     pub to: Point,
     #[serde(default)]
     pub label: String,
+    /// See `OverviewArrow::stale`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
 }
 
 impl Room {
@@ -83,6 +129,7 @@ impl Room {
             revision: 0,
             name: name.into(),
             floor: String::new(),
+            axes: None,
             note: String::new(),
             surfaces: BTreeMap::new(),
         }
@@ -107,6 +154,7 @@ impl Room {
     pub fn detach_photo(&mut self, surface: &str, file: &str) -> Option<Detail> {
         let s = self.surfaces.get_mut(surface)?;
         s.overviews.retain(|o| o.file != file);
+        s.order.retain(|f| f != file);
         for a in s.overviews.iter_mut().flat_map(|o| o.arrows.iter_mut()) {
             if a.detail.as_deref() == Some(file) {
                 a.detail = None;
@@ -114,17 +162,76 @@ impl Room {
         }
         s.details.remove(file)
     }
+
+    /// Remove the "poor quality" mark of a photo; tells whether it was set.
+    pub fn take_poor(&mut self, surface: &str, file: &str) -> bool {
+        self.surfaces
+            .get_mut(surface)
+            .is_some_and(|s| s.poor.remove(file))
+    }
+
+    /// A photo got replaced by another file: annotations follow the new name, the poor mark ends.
+    /// The arrows on that photo keep number and text but their positions are stale: they were
+    /// set on the old picture and have to be placed again.
+    pub fn rename_photo(&mut self, surface: &str, old: &str, new: &str) {
+        let Some(s) = self.surfaces.get_mut(surface) else {
+            return;
+        };
+        s.poor.remove(old);
+        if old != new {
+            s.order
+                .iter_mut()
+                .filter(|f| *f == old)
+                .for_each(|f| *f = new.into());
+            for o in s.overviews.iter_mut().filter(|o| o.file == old) {
+                o.file = new.into();
+            }
+            for a in s.overviews.iter_mut().flat_map(|o| o.arrows.iter_mut()) {
+                if a.detail.as_deref() == Some(old) {
+                    a.detail = Some(new.into());
+                }
+            }
+            if let Some(d) = s.details.remove(old) {
+                s.details.insert(new.into(), d);
+            }
+        }
+        for o in s.overviews.iter_mut().filter(|o| o.file == new) {
+            o.arrows.iter_mut().for_each(|a| a.stale = true);
+        }
+        if let Some(d) = s.details.get_mut(new) {
+            d.arrows.iter_mut().for_each(|a| a.stale = true);
+        }
+    }
 }
 
 impl Surface {
     /// Number of a detail image = 1-based position of the first overview arrow pointing at it,
-    /// counted across all overviews in order.
+    /// counted across all overviews in order. On `no_overview` surfaces, details without such an
+    /// arrow follow after the last arrow number, in file name order.
     pub fn detail_number(&self, file: &str) -> Option<usize> {
-        self.overviews
+        let arrows: Vec<_> = self.overviews.iter().flat_map(|o| &o.arrows).collect();
+        let pointed_at = |f: &str| arrows.iter().any(|a| a.detail.as_deref() == Some(f));
+        if let Some(i) = arrows
             .iter()
-            .flat_map(|o| &o.arrows)
             .position(|a| a.detail.as_deref() == Some(file))
-            .map(|i| i + 1)
+        {
+            return Some(i + 1);
+        }
+        if !self.no_overview || !self.details.contains_key(file) {
+            return None;
+        }
+        let mut free: Vec<&String> = self.details.keys().filter(|f| !pointed_at(f)).collect();
+        free.sort_by_key(|f| {
+            (
+                self.order
+                    .iter()
+                    .position(|o| o == *f)
+                    .unwrap_or(usize::MAX),
+                f.as_str(),
+            )
+        });
+        let k = free.iter().position(|f| *f == file)?;
+        Some(arrows.len() + k + 1)
     }
 
     /// Display numbers of a detail image's arrows ("3.1", "3.2", ...); empty if unreferenced.
@@ -162,7 +269,19 @@ pub struct Issue {
     pub problem: String,
 }
 
-/// Validate a room against the files that exist per surface (`files`: surface -> file names).
+fn stale_issue(add: &mut impl FnMut(&str, Option<&str>, &str), key: &str, file: &str, n: usize) {
+    if n > 0 {
+        let what = if n == 1 { "Pfeil" } else { "Pfeile" };
+        add(
+            key,
+            Some(file),
+            &format!("Foto ersetzt: {n} {what} neu setzen"),
+        );
+    }
+}
+
+/// What is still open in a room, given the files that exist per surface (`files`: surface -> names).
+/// Every surface must be documented, marked as missing, or switched off.
 pub fn validate(room: &Room, files: &BTreeMap<String, Vec<String>>) -> Vec<Issue> {
     let mut out = vec![];
     let mut add = |s: &str, f: Option<&str>, p: &str| {
@@ -173,43 +292,83 @@ pub fn validate(room: &Room, files: &BTreeMap<String, Vec<String>>) -> Vec<Issue
         })
     };
     let has = |s: &str, f: &str| files.get(s).is_some_and(|v| v.iter().any(|x| x == f));
-    for (s, surf) in &room.surfaces {
-        if !valid_surface(s) {
-            add(s, None, "unbekannte Fläche");
+    for s in room.surfaces.keys().filter(|s| !valid_surface(s)) {
+        add(s, None, "unbekannte Fläche");
+    }
+    let empty = Surface::default();
+    for key in SURFACES {
+        let surf = room.surfaces.get(key).unwrap_or(&empty);
+        if surf.disabled || surf.missing {
             continue;
         }
-        if surf.disabled {
+        let photos: &[String] = files.get(key).map_or(&[], |v| v);
+        for p in photos.iter().filter(|p| surf.poor.contains(*p)) {
+            add(
+                key,
+                Some(p),
+                "Foto minderwertig – neu aufnehmen und ersetzen",
+            );
+        }
+        if surf.overviews.is_empty() && surf.details.is_empty() {
+            add(
+                key,
+                None,
+                if photos.is_empty() {
+                    "Noch keine Fotos (hochladen oder als „fehlt“ / „nicht im PDF“ markieren)"
+                } else {
+                    "Fotos vorhanden, aber noch nichts annotiert"
+                },
+            );
             continue;
         }
-        if surf.overviews.is_empty() {
-            if !surf.missing {
-                add(s, None, "Fläche ohne Übersicht");
-            }
-            continue;
+        if surf.overviews.is_empty() && !surf.no_overview {
+            add(
+                key,
+                None,
+                "Fläche ohne Übersicht (oder „Übersicht nicht nötig“ wählen)",
+            );
         }
         for ov in &surf.overviews {
-            if !has(s, &ov.file) {
-                add(s, Some(&ov.file), "Datei fehlt");
+            if !has(key, &ov.file) {
+                add(key, Some(&ov.file), "Datei fehlt");
             }
+            stale_issue(
+                &mut add,
+                key,
+                &ov.file,
+                ov.arrows.iter().filter(|a| a.stale).count(),
+            );
         }
         for a in surf.overviews.iter().flat_map(|o| &o.arrows) {
             match &a.detail {
-                Some(d) if !has(s, d) => add(s, Some(d), "Datei fehlt"),
+                Some(d) if !has(key, d) => add(key, Some(d), "Datei fehlt"),
                 Some(d) if !surf.details.contains_key(d) => {
-                    add(s, Some(d), "Detail ohne Annotation")
+                    add(key, Some(d), "Detail ohne Annotation")
                 }
                 None if a.label.trim().is_empty() => {
-                    add(s, None, "Übersichtspfeil ohne Detail und Text")
+                    add(key, None, "Übersichtspfeil ohne Detail und Text")
                 }
                 _ => {}
             }
         }
         for (f, d) in &surf.details {
             if surf.detail_number(f).is_none() {
-                add(s, Some(f), "Detail ohne Übersichtspfeil");
+                add(key, Some(f), "Detail ohne Übersichtspfeil");
             }
             if d.arrows.iter().any(|a| a.label.trim().is_empty()) {
-                add(s, Some(f), "Pfeil ohne Text");
+                add(key, Some(f), "Pfeil ohne Text");
+            }
+            stale_issue(
+                &mut add,
+                key,
+                f,
+                d.arrows.iter().filter(|a| a.stale).count(),
+            );
+        }
+        for p in photos {
+            let used = surf.overviews.iter().any(|o| &o.file == p) || surf.details.contains_key(p);
+            if !used && !surf.poor.contains(p) {
+                add(key, Some(p), "Foto noch nicht verwendet");
             }
         }
     }
@@ -222,6 +381,7 @@ mod tests {
 
     fn oa(id: &str, detail: Option<&str>) -> OverviewArrow {
         OverviewArrow {
+            stale: false,
             id: id.into(),
             from: [0., 0.],
             to: [1., 1.],
@@ -231,6 +391,7 @@ mod tests {
     }
     fn da(id: &str, label: &str) -> DetailArrow {
         DetailArrow {
+            stale: false,
             id: id.into(),
             from: [0., 0.],
             to: [1., 1.],
@@ -283,6 +444,182 @@ mod tests {
     }
 
     #[test]
+    fn details_without_overview_are_numbered_when_allowed() {
+        let mut s = surface(); // arrows 1 -> a.jpg, 2 -> b.jpg
+        s.details.insert("c.jpg".into(), Detail::default());
+        s.details.insert("d.jpg".into(), Detail::default());
+        assert_eq!(
+            s.detail_number("c.jpg"),
+            None,
+            "needs an overview arrow by default"
+        );
+        s.no_overview = true;
+        assert_eq!(
+            s.detail_number("b.jpg"),
+            Some(2),
+            "arrows keep their numbers"
+        );
+        assert_eq!(s.detail_number("c.jpg"), Some(3));
+        assert_eq!(s.detail_number("d.jpg"), Some(4));
+        assert_eq!(s.detail_number("nope.jpg"), None);
+        s.overviews.clear(); // a surface with only detail photos
+        assert_eq!(s.detail_number("a.jpg"), Some(1));
+        assert_eq!(s.detail_number("d.jpg"), Some(4));
+    }
+
+    #[test]
+    fn photo_order_decides_numbers_of_free_details() {
+        let mut s = Surface {
+            no_overview: true,
+            ..Default::default()
+        };
+        for f in ["a.jpg", "b.jpg", "c.jpg"] {
+            s.details.insert(f.into(), Detail::default());
+        }
+        assert_eq!(s.detail_number("a.jpg"), Some(1)); // name order without a wish
+        s.order = vec!["c.jpg".into(), "a.jpg".into()];
+        assert_eq!(s.detail_number("c.jpg"), Some(1));
+        assert_eq!(s.detail_number("a.jpg"), Some(2));
+        assert_eq!(s.detail_number("b.jpg"), Some(3), "unlisted files follow");
+    }
+
+    #[test]
+    fn axes_are_written_like_on_the_plan() {
+        let both = Axes {
+            num: Some([1, 2]),
+            letter: Some(['A', 'C']),
+        };
+        assert_eq!(both.label(), "1-2 x A-C");
+        assert_eq!(
+            Axes {
+                num: Some([3, 3]),
+                letter: Some(['B', 'B'])
+            }
+            .label(),
+            "3 x B"
+        );
+        assert_eq!(
+            Axes {
+                num: None,
+                letter: Some(['A', 'C'])
+            }
+            .label(),
+            "A-C"
+        );
+        assert_eq!(Axes::default().label(), "");
+        let json = serde_json::to_string(&both).unwrap();
+        assert_eq!(json, r#"{"num":[1,2],"letter":["A","C"]}"#);
+        assert_eq!(serde_json::from_str::<Axes>(&json).unwrap(), both);
+        assert!(serde_json::from_str::<Axes>(r#"{"letter":["AB","C"]}"#).is_err());
+    }
+
+    #[test]
+    fn validation_lists_what_is_open() {
+        let mut room = Room::new("X");
+        let files: BTreeMap<String, Vec<String>> = [
+            (
+                "W1".to_string(),
+                vec!["o.jpg".to_string(), "a.jpg".into(), "extra.jpg".into()],
+            ),
+            ("W2".to_string(), vec!["p.jpg".to_string()]),
+        ]
+        .into();
+        let mut w1 = surface();
+        w1.details.clear();
+        w1.overviews[0].file = "o.jpg".into();
+        w1.overviews[0].arrows = vec![];
+        room.surfaces.insert("W1".into(), w1);
+        let probs: Vec<(String, Option<String>, String)> = validate(&room, &files)
+            .into_iter()
+            .map(|i| (i.surface, i.file, i.problem))
+            .collect();
+        let has = |s: &str, f: Option<&str>, p: &str| {
+            probs
+                .iter()
+                .any(|x| x.0 == s && x.1.as_deref() == f && x.2.contains(p))
+        };
+        assert!(has("W1", Some("a.jpg"), "noch nicht verwendet"));
+        assert!(has("W1", Some("extra.jpg"), "noch nicht verwendet"));
+        assert!(!has("W1", Some("o.jpg"), "noch nicht verwendet"));
+        assert!(has("W2", None, "noch nichts annotiert"));
+        assert!(has("W3", None, "Noch keine Fotos"));
+    }
+
+    #[test]
+    fn replacing_a_photo_keeps_annotations_and_clears_the_poor_mark() {
+        let mut room = Room::new("X");
+        let mut s = surface();
+        s.poor.insert("b.jpg".into());
+        s.poor.insert("o.jpg".into());
+        room.surfaces.insert("W1".into(), s);
+        room.rename_photo("W1", "b.jpg", "new.jpg");
+        room.rename_photo("W1", "o.jpg", "o2.jpg");
+        let s = &room.surfaces["W1"];
+        assert!(s.poor.is_empty());
+        assert_eq!(s.overviews[0].file, "o2.jpg");
+        assert_eq!(s.overviews[0].arrows[1].detail.as_deref(), Some("new.jpg"));
+        assert_eq!(s.details["new.jpg"].arrows.len(), 2);
+        assert!(!s.details.contains_key("b.jpg"));
+        assert_eq!(s.detail_number("new.jpg"), Some(2));
+        // positions belong to the old picture: all arrows of the replaced photos must be set again
+        assert!(s.details["new.jpg"].arrows.iter().all(|a| a.stale));
+        assert!(s.overviews[0].arrows.iter().all(|a| a.stale));
+    }
+
+    #[test]
+    fn stale_arrows_are_open_points_until_placed() {
+        let mut room = Room::new("X");
+        let mut s = surface();
+        s.details.get_mut("b.jpg").unwrap().arrows[0].stale = true;
+        room.surfaces.insert("W1".into(), s);
+        let files: BTreeMap<String, Vec<String>> = [(
+            "W1".to_string(),
+            vec!["o.jpg".to_string(), "a.jpg".into(), "b.jpg".into()],
+        )]
+        .into();
+        let hits: Vec<_> = validate(&room, &files)
+            .into_iter()
+            .filter(|i| i.problem.contains("neu setzen"))
+            .collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].file.as_deref(), Some("b.jpg"));
+        assert!(hits[0].problem.contains("1 Pfeil "));
+        let d = room
+            .surfaces
+            .get_mut("W1")
+            .unwrap()
+            .details
+            .get_mut("b.jpg")
+            .unwrap();
+        d.arrows[0].stale = false;
+        assert!(
+            !validate(&room, &files)
+                .iter()
+                .any(|i| i.problem.contains("neu setzen"))
+        );
+    }
+
+    #[test]
+    fn poor_photos_are_open_points() {
+        let mut room = Room::new("X");
+        let mut s = surface();
+        s.poor.insert("a.jpg".into());
+        s.poor.insert("gone.jpg".into()); // no such file any more: ignored
+        room.surfaces.insert("W1".into(), s);
+        let files: BTreeMap<String, Vec<String>> = [(
+            "W1".to_string(),
+            vec!["o.jpg".to_string(), "a.jpg".into(), "b.jpg".into()],
+        )]
+        .into();
+        let poor: Vec<_> = validate(&room, &files)
+            .into_iter()
+            .filter(|i| i.problem.contains("minderwertig"))
+            .map(|i| i.file.unwrap())
+            .collect();
+        assert_eq!(poor, ["a.jpg"]);
+    }
+
+    #[test]
     fn schema_1_single_overview_is_migrated() {
         let old = r#"{"schema":1,"revision":4,"name":"X","surfaces":{"W1":{"overview":
             {"file":"o.jpg","arrows":[{"id":"a","from":[0,0],"to":[1,1],"detail":"d.jpg"}]},"details":{}}}}"#;
@@ -326,8 +663,9 @@ mod tests {
             },
         );
         let issues = validate(&room, &BTreeMap::new());
-        assert_eq!(issues.len(), 1);
-        assert_eq!(issues[0].surface, "W3");
+        // W2 is missing and B is switched off: only the untouched walls are open
+        let open: Vec<_> = issues.iter().map(|i| i.surface.as_str()).collect();
+        assert_eq!(open, ["W1", "W3", "W4", "D"]);
     }
 
     #[test]

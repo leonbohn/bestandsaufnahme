@@ -96,6 +96,12 @@ Regeln:
   - Wird ein Pfeil gelöscht oder umsortiert, nummeriert sich alles konsistent neu.
 - **Reihenfolge** der Details im Report = Reihenfolge der Übersichtspfeile.
 - `surfaces.<Fläche>.missing: true` markiert eine nicht vorhandene Wand (offene Raumzone ohne Trennwand). Sie braucht keine Übersicht, die Validierung meldet sie nicht, im PDF steht „Keine Wand vorhanden“.
+- `surfaces.<Fläche>.no_overview: true` (Übersicht nicht nötig, z. B. Unterzug an der Grenze zu einem anderen Raum): Details ohne Übersichtspfeil werden nach den Pfeilnummern fortlaufend nummeriert (Dateinamen-Reihenfolge) und kommen ins PDF.
+- `surfaces.<Fläche>.disabled: true` lässt die Fläche ganz aus (PDF, Prüfung, Zählung); `note` an Raum, Fläche und Detail landet im PDF.
+- `surfaces.<Fläche>.poor: [Dateiname, …]` markiert minderwertige Fotos (Übersicht oder Detail); sie stehen in den offenen Punkten, bis sie ersetzt sind. Ersetzen (`POST …/photos/{surface}/{file}/replace`): das neue Foto übernimmt Pfeile und Texte, das alte kommt nach `trash/`, die Markierung entfällt.
+- Nach dem Ersetzen eines Fotos sind seine Pfeile `stale: true`: Nummer und Text bleiben, die Position gilt als ungültig. Sie werden in der UI nicht gezeichnet und müssen der Reihe nach neu gesetzt werden (erst dann sind neue Pfeile möglich); bis dahin stehen sie in den offenen Punkten, im PDF fehlen sie im Bild und die Legende vermerkt „Position noch offen“.
+- `axes: {num: [1, 2], letter: ["A", "C"]}` am Raum: begrenzende Gebäudeachsen (senkrecht 1, 2, 3 …, waagerecht A, B, C …), geschrieben „1-2 x A-C“; jede der beiden Angaben ist optional. Die vorhandenen Achsen (`numbers`, `letters`) stehen gebäudeweit in `$DATA_DIR/config.json` und werden auf der Startseite eingestellt (`GET`/`PUT /api/config`).
+- `surfaces.<Fläche>.order: [Dateiname, …]` ist die gewünschte Reihenfolge der Fotos links (Übersichten stehen immer oben, in ihrer Nummernreihenfolge); sie bestimmt auch die Nummern freier Details bei „Übersicht nicht nötig“.
 - Schema 1 (einzelnes `overview`) wird beim Laden/Speichern automatisch nach `overviews` migriert.
 - `revision` wird bei jedem Speichern erhöht und dient als Optimistic Lock (§6).
 - Die Begleitdatei verweist auf Dateinamen. Fehlende oder umbenannte Dateien meldet die Validierung (§6), sie werden nicht stillschweigend ignoriert.
