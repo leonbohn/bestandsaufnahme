@@ -4,17 +4,18 @@ mod store;
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Multipart, Path, State},
     http::{
         HeaderMap, StatusCode,
         header::{CACHE_CONTROL, CONTENT_TYPE},
     },
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use cache::{Cache, ImageInfo};
 use clap::Parser;
-use domain::{Issue, Room, validate};
+use domain::{Issue, Room, valid_name, validate};
+use rust_embed::RustEmbed;
 use serde::Serialize;
 use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc};
 use store::{Error, Store};
@@ -43,7 +44,7 @@ impl IntoResponse for Error {
         let code = match &self {
             Error::NotFound => StatusCode::NOT_FOUND,
             Error::BadName => StatusCode::BAD_REQUEST,
-            Error::Conflict(_) => StatusCode::CONFLICT,
+            Error::Conflict(_) | Error::Exists => StatusCode::CONFLICT,
             _ => {
                 tracing::error!("{self}");
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -87,7 +88,7 @@ async fn rooms(State(s): State<App>) -> Result<Json<Vec<RoomInfo>>, Error> {
                 let surfaces_with_overview = room
                     .surfaces
                     .values()
-                    .filter(|x| x.overview.is_some())
+                    .filter(|x| !x.overviews.is_empty())
                     .count();
                 Ok(RoomInfo {
                     name: room.name,
@@ -180,12 +181,86 @@ async fn issues(State(s): State<App>) -> Result<Json<BTreeMap<String, Vec<Issue>
     .await
 }
 
+#[derive(RustEmbed)]
+#[folder = "web/"]
+struct Web;
+
+/// Frontend: embedded in release builds, read from `web/` in debug builds.
+async fn frontend(uri: axum::http::Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let path = if path.is_empty() { "index.html" } else { path };
+    let Some(f) = Web::get(path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let ct = match path.rsplit('.').next() {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        _ => "application/octet-stream",
+    };
+    ([(CONTENT_TYPE, ct), (CACHE_CONTROL, "no-cache")], f.data).into_response()
+}
+
+fn is_image(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    [".jpg", ".jpeg", ".png"].iter().any(|e| l.ends_with(e))
+}
+
+/// Multipart upload; field name = `W1/IMG_1.jpg`. Streams to a temp file, never overwrites.
+async fn upload(
+    State(s): State<App>,
+    Path(room): Path<String>,
+    mut mp: Multipart,
+) -> Result<StatusCode, Error> {
+    use tokio::io::AsyncWriteExt;
+    let bad = |_| Error::BadName;
+    while let Some(mut field) = mp.next_field().await.map_err(bad)? {
+        let name = field.name().unwrap_or_default().to_string();
+        let (surface, file) = name.split_once('/').ok_or(Error::BadName)?;
+        if !valid_name(file) || !is_image(file) {
+            return Err(Error::BadName);
+        }
+        let dir = s.store.upload_dir(&room, surface)?;
+        let dst = dir.join(file);
+        if tokio::fs::try_exists(&dst).await? {
+            return Err(Error::Exists);
+        }
+        // leading dot: ignored by the file listing while incomplete
+        let tmp = dir.join(format!(".{file}.part"));
+        let written: Result<(), Error> = async {
+            let mut f = tokio::fs::File::create(&tmp).await?;
+            while let Some(chunk) = field.chunk().await.map_err(bad)? {
+                f.write_all(&chunk).await?;
+            }
+            f.sync_all().await?;
+            // hard_link fails if dst appeared meanwhile, so originals are never overwritten
+            match tokio::fs::hard_link(&tmp, &dst).await {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Error::Exists),
+                r => Ok(r?),
+            }
+        }
+        .await;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        written?;
+        if let Ok(info) = s.cache.info(&room, surface, file) {
+            let c = s.cache.clone();
+            tokio::spawn(async move { c.warm(vec![info]).await });
+        }
+    }
+    Ok(StatusCode::CREATED)
+}
+
 fn router(s: App) -> Router {
     Router::new()
         .route("/api/rooms", get(rooms))
         .route("/api/rooms/{room}", get(room).put(put_room))
         .route("/api/validate", get(issues))
         .route("/img/{variant}/{key}", get(img))
+        .route(
+            "/api/rooms/{room}/upload",
+            post(upload).layer(DefaultBodyLimit::disable()),
+        )
+        .fallback(frontend)
         .with_state(s)
 }
 

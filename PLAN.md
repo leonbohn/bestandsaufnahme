@@ -7,20 +7,20 @@ Ersetzt den bisherigen Workflow (DOCX mit eingefügten Bildern und Zeichenobjekt
 
 - **Nutzer:** ein Architekt (Windows, Browser), arbeitet im Büro, überträgt handschriftliche Notizen.
 - **Umfang:** ~20 Räume, mehrere hundert Fotos, Originale à 5–10 MB.
-- **Struktur:** Raum → Fläche (`W1`–`W4` im Uhrzeigersinn, `D` = Decke, `B` = Boden) → eine Übersicht + n Detailbilder.
+- **Struktur:** Raum → Fläche (`W1`–`W4` im Uhrzeigersinn, `D` = Decke, `B` = Boden) → eine oder mehrere Übersichten + n Detailbilder.
 - **Annotation:**
   - Übersicht: nummerierte Pfeile (1, 2, 3 …), jeder verweist auf ein Detailbild.
   - Detailbild: nummerierte Pfeile (3.1, 3.2 …) mit Beschreibungstext.
 - **Später:** gebündelter Export nach Typst → PDF.
 - **Kein** Word-Export.
-- **Betrieb:** axum-Server als NixOS-Modul auf dem VPS, hinter nginx mit TLS und HTTP Basic Auth.
+- **Betrieb:** axum-Server als NixOS-Modul auf dem VPS, hinter nginx mit TLS. Login über kanidm (OIDC) via oauth2-proxy, Zugriff nur für die Gruppe `bestandsaufnahme.users`.
 
 ## 2. Architektur
 
 ```
 Browser (Vanilla JS, SVG-Overlay)
    │  HTTPS + Basic Auth
-nginx (ACME, basicAuthFile, client_max_body_size)
+nginx (ACME, oauth2-proxy auth_request, client_max_body_size)
    │  http://127.0.0.1:<port>
 axum-Server
    ├── Dateisystem = Datenbank (Originale + room.json)
@@ -58,19 +58,21 @@ $DATA_DIR/
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "revision": 17,
   "name": "Flur",
   "floor": "EG",
   "note": "",
   "surfaces": {
     "W1": {
-      "overview": {
-        "file": "IMG_4700.jpg",
-        "arrows": [
-          { "id": "a7f3", "from": [0.21, 0.40], "to": [0.35, 0.52], "detail": "IMG_4711.jpg" }
-        ]
-      },
+      "overviews": [
+        {
+          "file": "IMG_4700.jpg",
+          "arrows": [
+            { "id": "a7f3", "from": [0.21, 0.40], "to": [0.35, 0.52], "detail": "IMG_4711.jpg" }
+          ]
+        }
+      ],
       "details": {
         "IMG_4711.jpg": {
           "arrows": [
@@ -88,11 +90,12 @@ Regeln:
 
 - **Koordinaten** relativ (0–1) zum **orientierungskorrigierten** Bild (siehe §5). `from` = Pfeilende (dort sitzt die Nummer), `to` = Spitze.
 - **IDs sind stabil** (kurze zufällige IDs). **Anzeigenummern werden immer abgeleitet**, nie gespeichert:
-  - Übersichtspfeil-Nr. = Position in `overview.arrows` (1-basiert).
+  - Übersichtspfeil-Nr. = Position in `overviews[].arrows` (1-basiert), **fortlaufend über alle Übersichten der Fläche** in Reihenfolge von `overviews`.
   - Detailbild-Nr. = Nr. des Übersichtspfeils, der darauf verweist.
   - Detailpfeil-Nr. = `<Detail-Nr>.<Position>`.
   - Wird ein Pfeil gelöscht oder umsortiert, nummeriert sich alles konsistent neu.
 - **Reihenfolge** der Details im Report = Reihenfolge der Übersichtspfeile.
+- Schema 1 (einzelnes `overview`) wird beim Laden/Speichern automatisch nach `overviews` migriert.
 - `revision` wird bei jedem Speichern erhöht und dient als Optimistic Lock (§6).
 - Die Begleitdatei verweist auf Dateinamen. Fehlende oder umbenannte Dateien meldet die Validierung (§6), sie werden nicht stillschweigend ignoriert.
 
@@ -192,7 +195,7 @@ Es ist kein HEIC dabei. Entweder mit Digitalkamera oder mit Pixel 9 Pro aufgenom
   - `typst` in `path` des Service (Phase 2).
 - **nginx:**
   - `enableACME`, `forceSSL`.
-  - `basicAuthFile`: Pfad aus agenix/sops, **nicht** im Nix-Store (`basicAuth = {…}` würde das Passwort in den Store schreiben).
+  - Auth: `services.oauth2-proxy` mit kanidm als OIDC-Provider (PKCE S256), Client-Secret und Cookie-Secret aus sops (nicht im Store). Alternativ `basicAuthFile` (Pfad aus sops, nie `basicAuth = {…}`).
   - `client_max_body_size 2G;` für Uploads.
   - Proxy auf `127.0.0.1:<port>`.
 - **Backup:** `services.restic.backups` für `dataDir`, mindestens `originals/` und `rooms/`; `cache/` ausschließen. Wichtig: Danach liegen die Originale nur noch auf dem VPS.
@@ -200,7 +203,7 @@ Es ist kein HEIC dabei. Entweder mit Digitalkamera oder mit Pixel 9 Pro aufgenom
 ## 10. Offene Fragen (vor M4 klären)
 
 1. Kamera/Format: JPEG oder HEIC?
-2. Gibt es Übersichtspfeile ohne Detailbild bzw. Detailbilder, die von mehreren Pfeilen referenziert werden?
+2. Gibt es Übersichtspfeile ohne Detailbild bzw. Detailbilder, die von mehreren Pfeilen referenziert werden? (Teilweise geklärt: Flächen können mehrere Übersichten haben, Nummerierung läuft durch.)
 3. Gibt es Bilder, die zu keiner Fläche passen (Ecken, Fenster, Installationen)? Eventuell eine zusätzliche Fläche `X`/„Sonstiges“.
 4. Brauchen Räume Metadaten über Name und Geschoss hinaus (Raumnummer laut Plan, Fläche, Nutzung)?
 5. Textbausteine für häufige Befunde („Setzriss“, „Feuchtefleck“, „Abplatzung“) als Autovervollständigung? Das spart bei hunderten Einträgen viel Tipparbeit.

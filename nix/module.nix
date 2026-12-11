@@ -25,6 +25,7 @@ in
       default = null;
       description = "Domain; sets up nginx with ACME, TLS and basic auth.";
     };
+    externalAuth = mkEnableOption "authentication handled outside this module (e.g. oauth2-proxy on the vhost)";
     basicAuthFile = mkOption {
       type = types.nullOr types.path;
       default = null;
@@ -34,8 +35,8 @@ in
 
   config = mkIf cfg.enable {
     assertions = [{
-      assertion = cfg.virtualHost == null || cfg.basicAuthFile != null;
-      message = "services.bestandsaufnahme: virtualHost requires basicAuthFile (the app has no auth of its own).";
+      assertion = cfg.virtualHost == null || cfg.basicAuthFile != null || cfg.externalAuth;
+      message = "services.bestandsaufnahme: virtualHost requires basicAuthFile or externalAuth (the app has no auth of its own).";
     }];
 
     users.users.bea = { isSystemUser = true; group = "bea"; };

@@ -2,6 +2,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub const SCHEMA: u32 = 2;
+
 pub const SURFACES: [&str; 6] = ["W1", "W2", "W3", "W4", "D", "B"];
 
 pub type Point = [f64; 2];
@@ -19,9 +21,14 @@ pub struct Room {
     pub surfaces: BTreeMap<String, Surface>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Surface {
-    pub overview: Option<Overview>,
+    /// A surface can have several overview photos; numbering continues across them in this order.
+    #[serde(default)]
+    pub overviews: Vec<Overview>,
+    /// Schema 1 had a single overview; read only, folded into `overviews` by `Room::normalize`.
+    #[serde(default, skip_serializing)]
+    overview: Option<Overview>,
     #[serde(default)]
     pub details: BTreeMap<String, Detail>,
 }
@@ -63,7 +70,7 @@ pub struct DetailArrow {
 impl Room {
     pub fn new(name: &str) -> Self {
         Room {
-            schema: 1,
+            schema: SCHEMA,
             revision: 0,
             name: name.into(),
             floor: String::new(),
@@ -73,12 +80,25 @@ impl Room {
     }
 }
 
+impl Room {
+    /// Upgrade data written by older schemas.
+    pub fn normalize(&mut self) {
+        for s in self.surfaces.values_mut() {
+            if let Some(o) = s.overview.take() {
+                s.overviews.insert(0, o);
+            }
+        }
+        self.schema = SCHEMA;
+    }
+}
+
 impl Surface {
-    /// Number of a detail image = 1-based position of the first overview arrow pointing at it.
+    /// Number of a detail image = 1-based position of the first overview arrow pointing at it,
+    /// counted across all overviews in order.
     pub fn detail_number(&self, file: &str) -> Option<usize> {
-        let arrows = &self.overview.as_ref()?.arrows;
-        arrows
+        self.overviews
             .iter()
+            .flat_map(|o| &o.arrows)
             .position(|a| a.detail.as_deref() == Some(file))
             .map(|i| i + 1)
     }
@@ -134,14 +154,16 @@ pub fn validate(room: &Room, files: &BTreeMap<String, Vec<String>>) -> Vec<Issue
             add(s, None, "unbekannte Fläche");
             continue;
         }
-        let Some(ov) = &surf.overview else {
+        if surf.overviews.is_empty() {
             add(s, None, "Fläche ohne Übersicht");
             continue;
-        };
-        if !has(s, &ov.file) {
-            add(s, Some(&ov.file), "Datei fehlt");
         }
-        for a in &ov.arrows {
+        for ov in &surf.overviews {
+            if !has(s, &ov.file) {
+                add(s, Some(&ov.file), "Datei fehlt");
+            }
+        }
+        for a in surf.overviews.iter().flat_map(|o| &o.arrows) {
             match &a.detail {
                 Some(d) if !has(s, d) => add(s, Some(d), "Datei fehlt"),
                 Some(d) if !surf.details.contains_key(d) => {
@@ -197,10 +219,11 @@ mod tests {
         );
         details.insert("a.jpg".into(), Detail::default());
         Surface {
-            overview: Some(Overview {
+            overviews: vec![Overview {
                 file: "o.jpg".into(),
                 arrows: vec![oa("1", Some("a.jpg")), oa("2", Some("b.jpg"))],
-            }),
+            }],
+            overview: None,
             details,
         }
     }
@@ -210,10 +233,35 @@ mod tests {
         let mut s = surface();
         assert_eq!(s.detail_number("b.jpg"), Some(2));
         assert_eq!(s.detail_arrow_numbers("b.jpg"), ["2.1", "2.2"]);
-        s.overview.as_mut().unwrap().arrows.remove(0); // delete arrow 1 -> renumber
+        s.overviews[0].arrows.remove(0); // delete arrow 1 -> renumber
         assert_eq!(s.detail_number("b.jpg"), Some(1));
         assert_eq!(s.detail_arrow_numbers("b.jpg"), ["1.1", "1.2"]);
         assert_eq!(s.detail_number("a.jpg"), None);
+    }
+
+    #[test]
+    fn numbering_continues_across_overviews() {
+        let mut s = surface();
+        s.overviews.push(Overview {
+            file: "o2.jpg".into(),
+            arrows: vec![oa("3", Some("c.jpg")), oa("4", None)],
+        });
+        s.details.insert("c.jpg".into(), Detail::default());
+        assert_eq!(s.detail_number("c.jpg"), Some(3));
+        s.overviews.swap(0, 1); // second photo first: its arrows come first now
+        assert_eq!(s.detail_number("c.jpg"), Some(1));
+        assert_eq!(s.detail_number("a.jpg"), Some(3));
+    }
+
+    #[test]
+    fn schema_1_single_overview_is_migrated() {
+        let old = r#"{"schema":1,"revision":4,"name":"X","surfaces":{"W1":{"overview":
+            {"file":"o.jpg","arrows":[{"id":"a","from":[0,0],"to":[1,1],"detail":"d.jpg"}]},"details":{}}}}"#;
+        let mut r: Room = serde_json::from_str(old).unwrap();
+        r.normalize();
+        assert_eq!(r.schema, SCHEMA);
+        assert_eq!(r.surfaces["W1"].overviews[0].file, "o.jpg");
+        assert!(!serde_json::to_string(&r).unwrap().contains("\"overview\""));
     }
 
     #[test]

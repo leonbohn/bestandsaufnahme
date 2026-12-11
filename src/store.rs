@@ -1,5 +1,5 @@
 //! Filesystem store: rooms from `originals/`, annotations in `rooms/<id>.json`, atomic save with backups.
-use crate::domain::{Room, SURFACES, default_name, valid_name};
+use crate::domain::{Room, SURFACES, default_name, valid_name, valid_surface};
 use std::{collections::BTreeMap, fs, io::Write, path::PathBuf, sync::Mutex};
 
 const KEEP_BACKUPS: usize = 50;
@@ -10,6 +10,8 @@ pub enum Error {
     NotFound,
     #[error("invalid name")]
     BadName,
+    #[error("already exists")]
+    Exists,
     #[error("revision conflict (current {0})")]
     Conflict(u64),
     #[error(transparent)]
@@ -76,10 +78,24 @@ impl Store {
         Ok(out)
     }
 
+    /// Surface folder of a room for new originals; creates the room on first upload.
+    pub fn upload_dir(&self, room: &str, surface: &str) -> Result<PathBuf, Error> {
+        if !valid_name(room) || !valid_surface(surface) {
+            return Err(Error::BadName);
+        }
+        let d = self.dir.join("originals").join(room).join(surface);
+        fs::create_dir_all(&d)?;
+        Ok(d)
+    }
+
     pub fn load(&self, id: &str) -> Result<Room, Error> {
         self.check_room(id)?;
         match fs::read(self.dir.join("rooms").join(format!("{id}.json"))) {
-            Ok(b) => Ok(serde_json::from_slice(&b)?),
+            Ok(b) => {
+                let mut r: Room = serde_json::from_slice(&b)?;
+                r.normalize();
+                Ok(r)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Room::new(&default_name(id))),
             Err(e) => Err(e.into()),
         }
@@ -101,6 +117,7 @@ impl Store {
             fs::copy(&path, bdir.join(format!("{:010}.json", current.revision)))?;
             prune(&bdir)?;
         }
+        room.normalize();
         room.revision = expected + 1;
         let tmp = path.with_extension("json.tmp");
         let mut f = fs::File::create(&tmp)?;
