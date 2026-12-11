@@ -87,7 +87,7 @@
     #heading(level: 2)[#s.title]
     #if s.note != "" [#note-box(s.note) #v(2mm)]
     #if s.missing [
-      Keine Wand vorhanden (offene Raumzone).
+      #multi(s.missing_text)
     ] else if s.overviews.len() == 0 and s.details.len() == 0 [
       Noch nicht dokumentiert.
     ]

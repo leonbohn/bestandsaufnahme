@@ -28,6 +28,8 @@ let dim = { w: 1, h: 1 };
 let drag = null;
 
 const surf = () => st.room.surfaces[st.surface];
+// Keep in sync with `default_missing_text` in src/domain.rs.
+const defaultMissing = (key) => ({ D: 'Keine Decke vorhanden', B: 'Kein Boden vorhanden' }[key] ?? 'Keine Wand vorhanden (offene Raumzone)');
 const isPoor = (f) => !!surf()?.poor?.includes(f);
 const ovs = () => surf()?.overviews ?? [];
 const ovCur = () => ovs().find((o) => o.file === st.file);
@@ -46,7 +48,7 @@ const imgs = () => {
 };
 const isOvFile = (f) => ovs().some((o) => o.file === f);
 const curImg = () => imgs().find((i) => i.file === st.file);
-const ensureSurf = () => (st.room.surfaces[st.surface] ??= { overviews: [], details: {}, missing: false, disabled: false, no_overview: false, poor: [], note: '' });
+const ensureSurf = () => (st.room.surfaces[st.surface] ??= { overviews: [], details: {}, missing: false, disabled: false, missing_text: '', no_overview: false, poor: [], note: '' });
 // Numbers continue across a surface's overviews, in overview order.
 // Same rule as `Surface::detail_number` on the server.
 const detailNo = (sf, file) => {
@@ -574,7 +576,17 @@ function renderBar() {
       h('input', { type: 'checkbox', checked: !!surf()?.no_overview, onchange: (e) => { ensureSurf().no_overview = e.target.checked; touch(); renderAll(); } }),
       ' Übersicht nicht nötig'));
   if (surf()?.disabled) bar.append(h('span', { class: 'muted' }, 'Diese Fläche wird ausgelassen'));
-  if (surf()?.missing && !surf()?.disabled) bar.append(h('span', { class: 'muted' }, 'Im PDF: „Keine Wand vorhanden (offene Raumzone)“'));
+  if (surf()?.missing && !surf()?.disabled) {
+    // text for the PDF; empty or unchanged default is stored as '' so the server's default applies
+    const ta = h('textarea', {
+      class: 'missing-text', rows: 1, title: 'Steht im PDF bei dieser Fläche',
+      oninput: (e) => { const v = e.target.value.trim(); ensureSurf().missing_text = v === defaultMissing(st.surface) ? '' : v; autosize(e.target); touch(); },
+      onkeydown: (e) => { if (e.key === 'Escape') e.target.blur(); },
+    }, surf().missing_text || defaultMissing(st.surface));
+    bar.append(h('div', { class: 'missing-box' }, h('span', { class: 'muted' }, 'Text im PDF: '), ta));
+    autosize(ta); // no-op until attached, so also after the bar is in the DOM
+    requestAnimationFrame(() => autosize(ta));
+  }
   if (!st.file) return;
   bar.append(h('b', {}, st.file));
   bar.append(h('label', { class: 'poor-toggle', title: 'Foto ist zu schlecht: erscheint in den offenen Punkten, bis es ersetzt ist' },

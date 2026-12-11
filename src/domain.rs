@@ -58,6 +58,9 @@ pub struct Surface {
     /// The wall does not exist (open room zone without a partition): nothing to document.
     #[serde(default)]
     pub missing: bool,
+    /// What to say in the PDF about a missing surface; empty = the default for that surface.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub missing_text: String,
     /// Not part of the documentation at all (e.g. irrelevant floor): not validated, not exported.
     #[serde(default)]
     pub disabled: bool,
@@ -204,7 +207,26 @@ impl Room {
     }
 }
 
+/// Keep in sync with `defaultMissing` in web/app.js (it prefills the text field).
+pub fn default_missing_text(key: &str) -> &'static str {
+    match key {
+        "D" => "Keine Decke vorhanden",
+        "B" => "Kein Boden vorhanden",
+        _ => "Keine Wand vorhanden (offene Raumzone)",
+    }
+}
+
 impl Surface {
+    /// The text for a missing surface: the user's own, or the default.
+    pub fn missing_note(&self, key: &str) -> String {
+        let t = self.missing_text.trim();
+        if t.is_empty() {
+            default_missing_text(key).into()
+        } else {
+            t.into()
+        }
+    }
+
     /// Number of a detail image = 1-based position of the first overview arrow pointing at it,
     /// counted across all overviews in order. On `no_overview` surfaces, details without such an
     /// arrow follow after the last arrow number, in file name order.
@@ -642,6 +664,30 @@ mod tests {
         room.detach_photo("W1", "o.jpg"); // the overview itself
         assert!(room.surfaces["W1"].overviews.is_empty());
         assert!(room.detach_photo("W9", "x.jpg").is_none());
+    }
+
+    #[test]
+    fn missing_note_defaults_and_can_be_edited() {
+        let mut s = Surface {
+            missing: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            s.missing_note("W2"),
+            "Keine Wand vorhanden (offene Raumzone)"
+        );
+        assert_eq!(s.missing_note("D"), "Keine Decke vorhanden");
+        assert_eq!(s.missing_note("B"), "Kein Boden vorhanden");
+        s.missing_text = "  Hier war eine Trennwand,\nsie wurde abgebrochen.  ".into();
+        assert_eq!(
+            s.missing_note("W2"),
+            "Hier war eine Trennwand,\nsie wurde abgebrochen."
+        );
+        s.missing_text = "   ".into();
+        assert_eq!(
+            s.missing_note("W2"),
+            "Keine Wand vorhanden (offene Raumzone)"
+        );
     }
 
     #[test]

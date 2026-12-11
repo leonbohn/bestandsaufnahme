@@ -112,3 +112,5 @@ button.danger { color: #b30; }
 .thumb.drop-after { box-shadow: 0 4px 0 #05c; }
 #axes select { padding: 2px; }
 @media (max-width: 800px) { .thumb .badge.ov-badge { font-size: 11px; } #axes { flex-basis: 100%; } }
+.missing-box { flex-basis: 100%; display: flex; gap: 8px; align-items: flex-start; }
+.missing-text { flex: 1; min-width: 0; padding: 4px; resize: none; overflow: hidden; font: inherit; }

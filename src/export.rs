@@ -343,7 +343,7 @@ pub async fn build_report(
                 p["arrows"] = Value::Array(arrows);
                 dv.push(p);
             }
-            surfaces.push(json!({ "key": key, "title": surface_title(key), "missing": sf.missing, "note": sf.note, "overviews": overviews, "details": dv }));
+            surfaces.push(json!({ "key": key, "title": surface_title(key), "missing": sf.missing, "missing_text": sf.missing_note(key), "note": sf.note, "overviews": overviews, "details": dv }));
         }
         rooms.push(json!({ "id": id, "name": room.name, "floor": room.floor, "axes": room.axes.as_ref().map(crate::domain::Axes::label).unwrap_or_default(), "note": room.note, "surfaces": surfaces }));
     }
@@ -429,6 +429,7 @@ mod tests {
             "W2".into(),
             Surface {
                 missing: true,
+                missing_text: "Wand wurde abgebrochen\nsiehe Plan".into(),
                 note: "Hier steht\nein Kommentar".into(),
                 ..Default::default()
             },
@@ -486,6 +487,10 @@ mod tests {
         );
         assert_eq!(report["rooms"][0]["axes"], "1-2 x A-C");
         assert_eq!(report["rooms"][0]["surfaces"][1]["missing"], true);
+        assert_eq!(
+            report["rooms"][0]["surfaces"][1]["missing_text"],
+            "Wand wurde abgebrochen\nsiehe Plan"
+        );
         assert_eq!(report["rooms"][0]["surfaces"][2]["details"][0]["no"], "1");
         assert_eq!(
             report["rooms"][0]["surfaces"][2]["details"][0]["arrows"][0]["no"],
