@@ -190,7 +190,8 @@ Es ist kein HEIC dabei. Entweder mit Digitalkamera oder mit Pixel 9 Pro aufgenom
   - Optional später: Zoom/Pan für präzises Setzen.
 - **Mobil:** Responsives Layout (Foto oben, Steuerung darunter). Der Kamera-Knopf öffnet eine Live-Kamera (`getUserMedia` + `ImageCapture`), jede Aufnahme wird sofort in die gewählte Fläche hochgeladen, mehrere Fotos hintereinander möglich. Braucht HTTPS.
 - **Speichern:** Autosave mit Debounce (~1 s) plus Statusanzeige („gespeichert“ / „speichert…“ / „Konflikt“). Bei `409` Hinweis anzeigen und neu laden, nichts überschreiben.
-- **Upload:** `<input type="file" webkitdirectory>` bzw. Drag & Drop eines Ordners. So kann der Architekt einen kompletten Raumordner mit Unterordnern `W1` … `B` hochladen, die relativen Pfade bleiben erhalten.
+- **Upload:** Räume werden per Knopf angelegt, Fotos pro Fläche per Drag & Drop (auf Tab oder Bildbereich), Dateiauswahl oder Kamera hochgeladen. Der Upload eines kompletten Raumordners entfällt (Server-Route bleibt).
+- **Autovervollständigung:** Beim Schreiben von Pfeiltexten schlägt die App satzweise Texte aus allen bisherigen Pfeilbeschriftungen vor (`GET /api/labels`, Tab = übernehmen, ↑/↓ + Enter = wählen).
 
 ## 9. Nix
 

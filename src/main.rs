@@ -178,6 +178,22 @@ async fn img(
         .into_response())
 }
 
+/// Arrow texts of all rooms (`room id -> texts`): the corpus for the autocomplete in the editor.
+async fn labels(State(s): State<App>) -> Result<Json<BTreeMap<String, Vec<String>>>, Error> {
+    blocking(move || {
+        let mut out = BTreeMap::new();
+        for id in s.store.list_rooms()? {
+            let room = s.store.load(&id)?;
+            let l: Vec<String> = room.arrow_labels().into_iter().map(String::from).collect();
+            if !l.is_empty() {
+                out.insert(id, l);
+            }
+        }
+        Ok(Json(out))
+    })
+    .await
+}
+
 async fn get_config(State(s): State<App>) -> Result<Json<store::Config>, Error> {
     blocking(move || s.store.config().map(Json)).await
 }
@@ -458,6 +474,7 @@ fn router(s: App) -> Router {
         )
         .route("/api/validate", get(issues))
         .route("/api/config", get(get_config).put(put_config))
+        .route("/api/labels", get(labels))
         .route("/api/export", post(start_export).get(export_list))
         .route("/api/export/{job}", get(export_status))
         .route("/api/export/{job}/file", get(export_file))

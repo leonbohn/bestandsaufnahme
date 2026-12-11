@@ -218,29 +218,11 @@ async function showList(msg = '') {
     fetch('/api/config').then((r) => r.json()),
   ]);
   const status = h('p', { class: 'muted' }, msg);
-  // "R01_Flur/W1/IMG.jpg" uploads into room R01_Flur; anything else is ignored
-  const uploadFolders = async (items) => {
-    const jobs = [];
-    let skipped = 0;
-    for (const { f, path } of items) {
-      const p = path.split('/');
-      if (p.length !== 3 || !SURFACES.includes(p[1]) || !isImage(p[2])) skipped++;
-      else jobs.push({ room: p[0], rel: p[1] + '/' + p[2], f });
-    }
-    await runUploads(jobs, status, skipped);
-    showList(status.textContent);
-  };
-  const input = h('input', {
-    type: 'file', webkitdirectory: true, multiple: true,
-    onchange: (e) => uploadFolders([...e.target.files].map((f) => ({ f, path: f.webkitRelativePath }))),
-  });
   const page = h('div', { class: 'page' },
     h('h1', {}, 'Bauwerksdoku'),
     h('p', {}, h('button', { onclick: () => newRoom(rooms) }, '+ Neuer Raum'), ' ',
       h('button', { onclick: () => exportPdf([], status) }, 'Alle Räume als PDF'),
       ' ', h('span', { class: 'muted' }, 'Danach fügst du die Fotos pro Fläche per Drag & Drop hinzu.')),
-    h('p', {}, h('b', {}, 'Fertigen Raumordner hochladen: '), input,
-      h('br'), h('span', { class: 'muted' }, 'Oder Ordner auf diese Seite ziehen. Unterordner W1–W4, D, B; der Ordnername wird zur Raum-ID. Vorhandene Dateien werden übersprungen.')),
     axesConfig(config),
     status,
     todoSection(rooms, issues),
@@ -265,7 +247,6 @@ async function showList(msg = '') {
         h('td', { title: x.rooms.join(', ') }, x.rooms.length <= 3 ? x.rooms.join(', ') : `${x.rooms.length} Räume`),
         h('td', {}, `${(x.size / 1048576).toFixed(1)} MB`),
         h('td', {}, h('a', { href: `/api/export/${x.id}/file` }, 'Herunterladen'))))) : h('p', { class: 'muted' }, 'Noch keine Exporte.'));
-  acceptFiles(page, uploadFolders);
   app.replaceChildren(page);
 }
 
@@ -288,8 +269,8 @@ function todoSection(rooms, issues) {
   const open = rooms.filter((r) => issues[r.id]?.length);
   const total = open.reduce((n, r) => n + issues[r.id].length, 0);
   const link = (id, i) => '#/r/' + enc(id) + '/' + enc(i.surface) + (i.file ? '/' + enc(i.file) : '');
-  return h('div', { class: 'todo' },
-    h('h2', {}, total ? `Offene Punkte (${total} in ${open.length} ${open.length === 1 ? 'Raum' : 'Räumen'})` : 'Offene Punkte'),
+  const box = h('details', { class: 'todo', open: localStorage.getItem('bea.todo') !== 'closed' },
+    h('summary', {}, h('h2', {}, total ? `Offene Punkte (${total} in ${open.length} ${open.length === 1 ? 'Raum' : 'Räumen'})` : 'Offene Punkte')),
     total ? open.map((r) => {
       const bySurface = {};
       for (const i of issues[r.id]) (bySurface[i.surface] ??= []).push(i);
@@ -298,6 +279,8 @@ function todoSection(rooms, issues) {
         Object.entries(bySurface).map(([s, list]) => h('div', { class: 'todo-surface' }, h('b', {}, s),
           h('ul', {}, list.map((i) => h('li', {}, h('a', { href: link(r.id, i) }, i.problem), i.file ? h('span', { class: 'muted' }, ` – ${i.file}`) : null))))));
     }) : h('p', { class: 'ok' }, rooms.length ? 'Alles erledigt.' : 'Noch keine Räume.'));
+  box.addEventListener('toggle', () => localStorage.setItem('bea.todo', box.open ? 'open' : 'closed'));
+  return box;
 }
 
 async function newRoom(rooms) {
@@ -334,11 +317,11 @@ async function deleteRoom(id) {
 
 /* ---------- room page ---------- */
 async function openRoom(id, surface, file) {
-  const [r, cfg] = await Promise.all([fetch('/api/rooms/' + enc(id)), fetch('/api/config')]);
+  const [r, cfg, lab] = await Promise.all([fetch('/api/rooms/' + enc(id)), fetch('/api/config'), fetch('/api/labels')]);
   if (!r.ok) { alert('Raum nicht ladbar: ' + (await r.text())); location.hash = ''; return; }
   const d = await r.json();
   st = { id, room: d.room, images: d.images, surface: SURFACES.includes(surface) ? surface : 'W1', file: file || null,
-    config: await cfg.json(), sel: null, open: {}, dirty: false, saving: false, conflict: false };
+    config: await cfg.json(), labels: lab.ok ? await lab.json() : {}, sel: null, open: {}, dirty: false, saving: false, conflict: false };
   if (!curImg()) st.file = ovs()[0]?.file ?? imgs()[0]?.file ?? null;
   $('#app').replaceChildren(
     h('div', { id: 'room' },
@@ -723,14 +706,14 @@ function renderSide() {
     side.append(h('div', { class: 'arrow' + (a.id === st.sel ? ' sel' : '') + (a.stale ? ' stale' : '') + (a === nextStale ? ' next' : ''), 'data-id': a.id, onclick: () => select(a.id) },
       h('div', { class: 'row' },
         h('span', { class: 'no' }, numberOf(i), a.stale ? h('span', { class: 'stale-mark', title: 'Position neu setzen' }, ' ↻') : null),
-        h('textarea', {
+        h('div', { class: 'ta-wrap' }, h('textarea', {
           rows: 1, placeholder: (isOv() ? 'Text (falls ohne Detail)' : 'Beschreibung') + (coarse ? '' : ' · Umschalt+Enter = neue Zeile'),
           oninput: (e) => { a.label = e.target.value; autosize(e.target); touch(); },
           onfocus: () => select(a.id),
           onkeydown: (e) => {
             if (e.key === 'Escape' || (e.key === 'Enter' && !e.shiftKey && !coarse)) { e.preventDefault(); e.target.blur(); }
           },
-        }, a.label ?? ''),
+        }, a.label ?? ''), h('div', { class: 'suggest', hidden: true })),
         h('button', { title: 'nach oben', disabled: i === 0, onclick: move(-1) }, '↑'),
         h('button', { title: 'nach unten', disabled: i === list.length - 1, onclick: move(1) }, '↓'),
         h('button', { title: 'löschen', onclick: () => { arrowsW().splice(i, 1); st.sel = null; touch(); renderAll(); } }, '✕')),
@@ -739,10 +722,91 @@ function renderSide() {
           h('button', { onclick: () => { a.detail = null; touch(); renderAll(); } }, 'lösen')]
         : h('em', { class: 'muted' }, 'Kein Detail – Pfeil markiert lassen und Thumbnail anklicken')) : null));
   });
+  side.querySelectorAll('.ta-wrap').forEach((w, i) => attachSuggest(w.querySelector('textarea'), w.querySelector('.suggest'), list[i]));
   side.querySelectorAll('textarea').forEach(autosize); // needs the elements in the DOM
 }
 
 const coarse = matchMedia('(pointer: coarse)').matches; // touch device: no Shift+Enter
+/* ---------- autocomplete for arrow texts ---------- */
+// Sentences from all arrow texts written so far (other rooms from the server, this room live).
+const sentences = (text) => (text ?? '').split('\n')
+  .flatMap((l) => l.split(/(?<![Cc]a)\.\s+(?=[A-ZÄÖÜ])/))
+  .map((s) => s.trim().replace(/[.;,]+$/, '').trim())
+  .filter((s) => s.length >= 3);
+
+function corpus(exceptArrowId) {
+  const map = new Map(); // lowercased sentence -> { n, forms }
+  const add = (label) => {
+    for (const s of sentences(label)) {
+      const e = map.get(s.toLowerCase()) ?? { n: 0, forms: new Map() };
+      e.n++;
+      e.forms.set(s, (e.forms.get(s) ?? 0) + 1);
+      map.set(s.toLowerCase(), e);
+    }
+  };
+  for (const [room, list] of Object.entries(st.labels ?? {})) if (room !== st.id) list.forEach(add);
+  for (const sf of Object.values(st.room.surfaces)) {
+    for (const a of sf.overviews.flatMap((o) => o.arrows)) if (a.id !== exceptArrowId) add(a.label);
+    for (const a of Object.values(sf.details).flatMap((d) => d.arrows)) if (a.id !== exceptArrowId) add(a.label);
+  }
+  return [...map.values()].map((e) => ({ n: e.n, text: [...e.forms.entries()].sort((x, y) => y[1] - x[1])[0][0] }));
+}
+
+// Start of the sentence the caret is in (after the last line break or ". ").
+const segmentStart = (pre) => Math.max(pre.lastIndexOf('\n') + 1, pre.lastIndexOf('. ') >= 0 ? pre.lastIndexOf('. ') + 2 : 0);
+
+function suggestions(typed, arrowId) {
+  const q = typed.trim().toLowerCase();
+  if (q.length < 2) return [];
+  const words = (t) => t.toLowerCase().split(/[\s,;()]+/);
+  return corpus(arrowId)
+    .map((c) => ({ ...c, rank: c.text.toLowerCase() === q ? -1 : c.text.toLowerCase().startsWith(q) ? 0 : q.length >= 3 && words(c.text).some((w) => w.startsWith(q)) ? 1 : -1 }))
+    .filter((c) => c.rank >= 0)
+    .sort((a, b) => a.rank - b.rank || b.n - a.n || a.text.localeCompare(b.text))
+    .slice(0, 6);
+}
+
+// Dropdown under a textarea. Tab accepts the first (or the chosen) entry, ↑/↓ choose, Esc closes.
+// Enter only accepts when an entry was chosen with ↑/↓, otherwise it works as before.
+function attachSuggest(ta, box, arrow) {
+  let items = [], idx = -1;
+  const hide = () => { items = []; idx = -1; box.hidden = true; box.replaceChildren(); };
+  const draw = () => {
+    box.hidden = !items.length;
+    box.replaceChildren(...items.map((c, i) => h('div', {
+      class: 'sug' + (i === idx ? ' on' : ''),
+      onmousedown: (e) => { e.preventDefault(); accept(c); }, // keep the focus in the textarea
+    }, c.text, c.n > 1 ? h('span', { class: 'muted' }, `  ×${c.n}`) : null)));
+  };
+  const update = () => {
+    const pre = ta.value.slice(0, ta.selectionStart);
+    items = suggestions(pre.slice(segmentStart(pre)), arrow.id);
+    idx = -1;
+    draw();
+  };
+  function accept(c) {
+    const pos = ta.selectionStart, pre = ta.value.slice(0, pos), start = segmentStart(pre);
+    const head = ta.value.slice(0, start) + c.text;
+    ta.value = head + ta.value.slice(pos);
+    ta.setSelectionRange(head.length, head.length);
+    arrow.label = ta.value;
+    autosize(ta);
+    touch();
+    hide();
+  }
+  ta.addEventListener('input', update);
+  ta.addEventListener('blur', hide);
+  ta.addEventListener('keydown', (e) => {
+    if (!items.length) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      idx = (idx + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+      draw(); e.preventDefault(); e.stopImmediatePropagation();
+    } else if (e.key === 'Tab' || (e.key === 'Enter' && idx >= 0)) {
+      accept(items[Math.max(idx, 0)]); e.preventDefault(); e.stopImmediatePropagation();
+    } else if (e.key === 'Escape') { hide(); e.preventDefault(); e.stopImmediatePropagation(); }
+  }, true); // capture: runs before the textarea's own Enter/Escape handling
+}
+
 const autosize = (el) => { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'; };
 
 function select(id) {

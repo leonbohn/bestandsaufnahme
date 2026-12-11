@@ -166,6 +166,25 @@ impl Room {
         s.details.remove(file)
     }
 
+    /// All non-empty arrow texts of the room (source for the autocomplete).
+    pub fn arrow_labels(&self) -> Vec<&str> {
+        self.surfaces
+            .values()
+            .flat_map(|s| {
+                let ov = s
+                    .overviews
+                    .iter()
+                    .flat_map(|o| o.arrows.iter().map(|a| a.label.as_str()));
+                let det = s
+                    .details
+                    .values()
+                    .flat_map(|d| d.arrows.iter().map(|a| a.label.as_str()));
+                ov.chain(det)
+            })
+            .filter(|l| !l.trim().is_empty())
+            .collect()
+    }
+
     /// Remove the "poor quality" mark of a photo; tells whether it was set.
     pub fn take_poor(&mut self, surface: &str, file: &str) -> bool {
         self.surfaces
@@ -664,6 +683,18 @@ mod tests {
         room.detach_photo("W1", "o.jpg"); // the overview itself
         assert!(room.surfaces["W1"].overviews.is_empty());
         assert!(room.detach_photo("W9", "x.jpg").is_none());
+    }
+
+    #[test]
+    fn arrow_labels_collects_overview_and_detail_texts() {
+        let mut room = Room::new("X");
+        let mut s = surface();
+        s.overviews[0].arrows[0].label = "Feuchtefleck".into();
+        s.details.get_mut("b.jpg").unwrap().arrows[0].label = "Setzriss im Putz".into();
+        room.surfaces.insert("W1".into(), s);
+        let mut labels = room.arrow_labels();
+        labels.sort();
+        assert_eq!(labels, ["Feuchtefleck", "Fleck", "Setzriss im Putz"]);
     }
 
     #[test]
