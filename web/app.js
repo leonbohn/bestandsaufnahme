@@ -33,7 +33,7 @@ const ovCur = () => ovs().find((o) => o.file === st.file);
 const isOv = () => !!ovCur();
 const imgs = () => st.images[st.surface] ?? [];
 const curImg = () => imgs().find((i) => i.file === st.file);
-const ensureSurf = () => (st.room.surfaces[st.surface] ??= { overviews: [], details: {} });
+const ensureSurf = () => (st.room.surfaces[st.surface] ??= { overviews: [], details: {}, missing: false });
 // Numbers continue across a surface's overviews, in overview order.
 const detailNo = (sf, file) => {
   const i = (sf?.overviews ?? []).flatMap((o) => o.arrows).findIndex((a) => a.detail === file);
@@ -207,7 +207,8 @@ async function showList(msg = '') {
   });
   const page = h('div', { class: 'page' },
     h('h1', {}, 'Bauwerksdoku'),
-    h('p', {}, h('button', { onclick: () => newRoom(rooms) }, '+ Neuer Raum'),
+    h('p', {}, h('button', { onclick: () => newRoom(rooms) }, '+ Neuer Raum'), ' ',
+      h('button', { onclick: () => exportPdf([], status) }, 'Alle Räume als PDF'),
       ' ', h('span', { class: 'muted' }, 'Danach fügst du die Fotos pro Fläche per Drag & Drop hinzu.')),
     h('p', {}, h('b', {}, 'Fertigen Raumordner hochladen: '), input,
       h('br'), h('span', { class: 'muted' }, 'Oder Ordner auf diese Seite ziehen. Unterordner W1–W4, D, B; der Ordnername wird zur Raum-ID. Vorhandene Dateien werden übersprungen.')),
@@ -218,12 +219,12 @@ async function showList(msg = '') {
         const iss = issues[r.id] ?? [];
         return h('tr', {},
           h('td', {}, h('a', { href: '#/r/' + enc(r.id) }, r.id), ' ', h('span', { class: 'muted' }, r.name)),
-          h('td', {}, `${r.surfaces_with_overview} / 6`),
+          h('td', {}, `${r.surfaces_with_overview} / ${6 - r.surfaces_missing}`, r.surfaces_missing ? h('span', { class: 'muted' }, ` (${r.surfaces_missing} fehlend)`) : null),
           h('td', {}, iss.length
             ? h('details', {}, h('summary', { class: 'bad' }, `${iss.length} Probleme`),
               iss.map((i) => h('div', {}, `${i.surface}${i.file ? ' / ' + i.file : ''}: ${i.problem}`)))
             : h('span', { class: 'muted' }, '–')),
-          h('td', {}, h('button', { class: 'danger', onclick: () => deleteRoom(r.id) }, 'Löschen')));
+          h('td', {}, h('button', { onclick: () => exportPdf([r.id], status) }, 'PDF'), ' ', h('button', { class: 'danger', onclick: () => deleteRoom(r.id) }, 'Löschen')));
       })),
     rooms.length ? null : h('p', { class: 'muted' }, 'Noch keine Räume.'));
   acceptFiles(page, uploadFolders);
@@ -237,6 +238,21 @@ async function newRoom(rooms) {
   const r = await fetch('/api/rooms', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }) });
   if (r.ok) location.hash = '#/r/' + enc(id);
   else alert(r.status === 409 ? 'Diesen Raum gibt es schon.' : 'Ungültiger Name: ' + (await r.text()));
+}
+
+async function exportPdf(rooms, out) {
+  out.textContent = 'PDF wird erstellt …';
+  try {
+    const r = await fetch('/api/export', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ rooms }) });
+    if (!r.ok) { out.textContent = 'Export fehlgeschlagen: ' + (await r.text()); return; }
+    const { job } = await r.json();
+    for (;;) {
+      await new Promise((ok) => setTimeout(ok, 1500));
+      const j = await (await fetch('/api/export/' + job)).json();
+      if (j.state === 'done') { out.textContent = 'PDF fertig.'; location.href = `/api/export/${job}/file`; return; }
+      if (j.state === 'failed') { out.textContent = 'Export fehlgeschlagen: ' + j.error; return; }
+    }
+  } catch (e) { out.textContent = 'Export fehlgeschlagen: ' + e.message; }
 }
 
 async function deleteRoom(id) {
@@ -262,6 +278,7 @@ async function openRoom(id, surface, file) {
         h('b', {}, id),
         h('input', { value: st.room.name, placeholder: 'Name', oninput: (e) => { st.room.name = e.target.value; touch(); } }),
         h('input', { value: st.room.floor, placeholder: 'Geschoss', size: 6, oninput: (e) => { st.room.floor = e.target.value; touch(); } }),
+        h('button', { onclick: async () => { if (await flush()) exportPdf([st.id], $('#upmsg')); } }, 'PDF'),
         h('span', { id: 'upmsg', class: 'muted' }),
         h('span', { id: 'status' }, 'gespeichert')),
       h('div', { id: 'tabs' }),
@@ -301,9 +318,9 @@ function renderAll() {
 
 function renderTabs() {
   $('#tabs').replaceChildren(...SURFACES.map((s, i) => h('button', {
-    class: (s === st.surface ? 'active ' : '') + (st.room.surfaces[s]?.overviews?.length ? 'has-ov' : ''),
+    class: (s === st.surface ? 'active ' : '') + (st.room.surfaces[s]?.overviews?.length ? 'has-ov ' : '') + (st.room.surfaces[s]?.missing ? 'missing' : ''),
     title: `Taste ${i + 1}`, onclick: () => go(s),
-  }, `${s} (${(st.images[s] ?? []).length})`)));
+  }, st.room.surfaces[s]?.missing ? `${s} ✕` : `${s} (${(st.images[s] ?? []).length})`)));
   document.querySelectorAll('#tabs button').forEach((b, i) => {
     acceptFiles(b, (items) => uploadTo(SURFACES[i], items));
     b.addEventListener('dragover', (e) => {
@@ -344,7 +361,12 @@ function renderBar() {
     type: 'file', multiple: true, accept: 'image/jpeg,image/png', hidden: true,
     onchange: (e) => uploadTo(st.surface, [...e.target.files].map((f) => ({ f, path: f.name }))),
   });
-  bar.append(pick, h('button', { onclick: () => pick.click() }, 'Fotos hinzufügen'));
+  const name = { D: 'Decke', B: 'Boden' }[st.surface] ?? 'Wand';
+  bar.append(pick, h('button', { onclick: () => pick.click() }, 'Fotos hinzufügen'),
+    h('label', { class: 'missing-toggle', title: 'Es gibt hier keine Trennwand (offene Raumzone)' },
+      h('input', { type: 'checkbox', checked: !!surf()?.missing, onchange: (e) => { ensureSurf().missing = e.target.checked; touch(); renderAll(); } }),
+      ` ${name} fehlt`));
+  if (surf()?.missing) bar.append(h('span', { class: 'muted' }, 'Im PDF: „Keine Wand vorhanden (offene Raumzone)“'));
   if (!st.file) return;
   bar.append(h('b', {}, st.file));
   bar.append(h('span', { class: 'photo-actions' },

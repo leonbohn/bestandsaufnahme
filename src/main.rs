@@ -1,5 +1,6 @@
 mod cache;
 mod domain;
+mod export;
 mod store;
 
 use axum::{
@@ -15,6 +16,7 @@ use axum::{
 use cache::{Cache, ImageInfo};
 use clap::Parser;
 use domain::{Issue, Room, valid_name, validate};
+use export::{Job, Jobs};
 use rust_embed::RustEmbed;
 use serde::Serialize;
 use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc};
@@ -37,6 +39,7 @@ struct Config {
 struct App {
     store: Arc<Store>,
     cache: Arc<Cache>,
+    jobs: Arc<Jobs>,
 }
 
 impl IntoResponse for Error {
@@ -59,6 +62,7 @@ struct RoomInfo {
     id: String,
     name: String,
     surfaces_with_overview: usize,
+    surfaces_missing: usize,
     issues: usize,
 }
 
@@ -90,7 +94,9 @@ async fn rooms(State(s): State<App>) -> Result<Json<Vec<RoomInfo>>, Error> {
                     .values()
                     .filter(|x| !x.overviews.is_empty())
                     .count();
+                let surfaces_missing = room.surfaces.values().filter(|x| x.missing).count();
                 Ok(RoomInfo {
+                    surfaces_missing,
                     name: room.name,
                     id,
                     surfaces_with_overview,
@@ -255,6 +261,65 @@ async fn create_room(State(s): State<App>, Json(r): Json<NewRoom>) -> Result<Sta
     Ok(StatusCode::CREATED)
 }
 
+#[derive(serde::Deserialize, Default)]
+struct ExportReq {
+    /// Empty = all rooms.
+    #[serde(default)]
+    rooms: Vec<String>,
+}
+
+async fn start_export(
+    State(s): State<App>,
+    Json(r): Json<ExportReq>,
+) -> Result<Json<serde_json::Value>, Error> {
+    let jobs = s.jobs.clone();
+    let (store, cache) = (s.store.clone(), s.cache.clone());
+    let ids = blocking(move || {
+        let ids = if r.rooms.is_empty() {
+            store.list_rooms()?
+        } else {
+            r.rooms
+        };
+        for id in &ids {
+            store.load(id)?; // validates the name and that the room exists
+        }
+        if ids.is_empty() {
+            Err(Error::NotFound)
+        } else {
+            Ok(ids)
+        }
+    })
+    .await?;
+    let job = jobs.start(s.store.clone(), cache, ids);
+    Ok(Json(serde_json::json!({ "job": job })))
+}
+
+async fn export_status(State(s): State<App>, Path(job): Path<String>) -> Result<Json<Job>, Error> {
+    s.jobs.get(&job).map(Json).ok_or(Error::NotFound)
+}
+
+async fn export_file(State(s): State<App>, Path(job): Path<String>) -> Result<Response, Error> {
+    let j = s
+        .jobs
+        .get(&job)
+        .filter(|j| j.state == "done")
+        .ok_or(Error::NotFound)?;
+    // `job` is a key of the job map, so it is a generated hex id, never a user-chosen path
+    let bytes = tokio::fs::read(export::pdf_path(&s.store, &job)).await?;
+    let disposition = format!(
+        "attachment; filename=\"{}\"",
+        j.filename.unwrap_or_default()
+    );
+    Ok((
+        [
+            (CONTENT_TYPE, "application/pdf".to_string()),
+            (axum::http::header::CONTENT_DISPOSITION, disposition),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 fn is_image(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
     [".jpg", ".jpeg", ".png"].iter().any(|e| l.ends_with(e))
@@ -317,6 +382,9 @@ fn router(s: App) -> Router {
             axum::routing::delete(delete_photo),
         )
         .route("/api/validate", get(issues))
+        .route("/api/export", post(start_export))
+        .route("/api/export/{job}", get(export_status))
+        .route("/api/export/{job}/file", get(export_file))
         .route("/img/{variant}/{key}", get(img))
         .route(
             "/api/rooms/{room}/upload",
@@ -337,6 +405,7 @@ async fn main() -> anyhow::Result<()> {
             c.export_max_edge,
         )),
         store: Arc::new(Store::new(c.data_dir)),
+        jobs: Arc::default(),
     };
     // Warm the cache in the background; GET /api/rooms/{room} registers keys on demand either way.
     let s2 = state.clone();

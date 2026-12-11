@@ -42,3 +42,5 @@ header input { padding: 4px 6px; }
 #upmsg { font-size: 12px; }
 .photo-actions { margin-left: auto; display: flex; gap: 6px; }
 button.danger { color: #b30; }
+#tabs button.missing { text-decoration: line-through; opacity: .7; }
+.missing-toggle { margin-left: 8px; }

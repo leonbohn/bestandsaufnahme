@@ -95,6 +95,7 @@ Regeln:
   - Detailpfeil-Nr. = `<Detail-Nr>.<Position>`.
   - Wird ein Pfeil gelöscht oder umsortiert, nummeriert sich alles konsistent neu.
 - **Reihenfolge** der Details im Report = Reihenfolge der Übersichtspfeile.
+- `surfaces.<Fläche>.missing: true` markiert eine nicht vorhandene Wand (offene Raumzone ohne Trennwand). Sie braucht keine Übersicht, die Validierung meldet sie nicht, im PDF steht „Keine Wand vorhanden“.
 - Schema 1 (einzelnes `overview`) wird beim Laden/Speichern automatisch nach `overviews` migriert.
 - `revision` wird bei jedem Speichern erhöht und dient als Optimistic Lock (§6).
 - Die Begleitdatei verweist auf Dateinamen. Fehlende oder umbenannte Dateien meldet die Validierung (§6), sie werden nicht stillschweigend ignoriert.
@@ -151,6 +152,8 @@ Es ist kein HEIC dabei. Entweder mit Digitalkamera oder mit Pixel 9 Pro aufgenom
 - **Config** über Env/CLI: `DATA_DIR`, `LISTEN`, `PREVIEW_MAX_EDGE`, `EXPORT_MAX_EDGE`.
 
 ## 7. Export (Phase 2)
+
+**Stand:** einfache Version läuft (`POST /api/export` mit `{rooms: []}` = alle, Status `GET /api/export/{job}`, Download `…/file`; Template `typst/report.typ`, eingebettete Typst-Fonts, kein Seitenverweis in der Legende, keine eigenen Fonts).
 
 - Das Backend erzeugt `report.json` (Räume in Reihenfolge, Flächen, Bildpfade der Export-Fassungen inkl. Breite/Höhe, Pfeile mit **abgeleiteten** Nummern, Texte) und ruft `typst compile` mit festem Template auf (`typst/report.typ`, liest per `json()`).
 - **Layout:**

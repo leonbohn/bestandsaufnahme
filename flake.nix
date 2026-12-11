@@ -12,6 +12,7 @@
           version = "0.1.0";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          nativeCheckInputs = [ pkgs.typst ]; # the export test compiles a real PDF
           meta.mainProgram = "bestandsaufnahme";
         };
       });

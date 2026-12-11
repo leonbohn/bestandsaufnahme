@@ -26,9 +26,12 @@ pub struct Surface {
     /// A surface can have several overview photos; numbering continues across them in this order.
     #[serde(default)]
     pub overviews: Vec<Overview>,
+    /// The wall does not exist (open room zone without a partition): nothing to document.
+    #[serde(default)]
+    pub missing: bool,
     /// Schema 1 had a single overview; read only, folded into `overviews` by `Room::normalize`.
     #[serde(default, skip_serializing)]
-    overview: Option<Overview>,
+    pub(crate) overview: Option<Overview>,
     #[serde(default)]
     pub details: BTreeMap<String, Detail>,
 }
@@ -170,7 +173,9 @@ pub fn validate(room: &Room, files: &BTreeMap<String, Vec<String>>) -> Vec<Issue
             continue;
         }
         if surf.overviews.is_empty() {
-            add(s, None, "Fläche ohne Übersicht");
+            if !surf.missing {
+                add(s, None, "Fläche ohne Übersicht");
+            }
             continue;
         }
         for ov in &surf.overviews {
@@ -238,8 +243,8 @@ mod tests {
                 file: "o.jpg".into(),
                 arrows: vec![oa("1", Some("a.jpg")), oa("2", Some("b.jpg"))],
             }],
-            overview: None,
             details,
+            ..Default::default()
         }
     }
 
@@ -291,6 +296,22 @@ mod tests {
         room.detach_photo("W1", "o.jpg"); // the overview itself
         assert!(room.surfaces["W1"].overviews.is_empty());
         assert!(room.detach_photo("W9", "x.jpg").is_none());
+    }
+
+    #[test]
+    fn missing_surface_needs_no_overview() {
+        let mut room = Room::new("X");
+        room.surfaces.insert(
+            "W2".into(),
+            Surface {
+                missing: true,
+                ..Default::default()
+            },
+        );
+        room.surfaces.insert("W3".into(), Surface::default());
+        let issues = validate(&room, &BTreeMap::new());
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].surface, "W3");
     }
 
     #[test]

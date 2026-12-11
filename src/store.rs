@@ -34,6 +34,10 @@ impl Store {
         }
     }
 
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
     pub fn list_rooms(&self) -> Result<Vec<String>, Error> {
         let mut v: Vec<String> = match fs::read_dir(self.dir.join("originals")) {
             Ok(rd) => rd
