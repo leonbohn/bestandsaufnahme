@@ -38,3 +38,7 @@ header input { padding: 4px 6px; }
 .arrow .row input { flex: 1; min-width: 0; padding: 4px; }
 .arrow .no { font-weight: 700; min-width: 2.5em; }
 .arrow .detail { margin-top: 4px; font-size: 12px; }
+.drop { outline: 3px dashed #05c; outline-offset: -3px; background: #eef5ff; }
+#upmsg { font-size: 12px; }
+.photo-actions { margin-left: auto; display: flex; gap: 6px; }
+button.danger { color: #b30; }

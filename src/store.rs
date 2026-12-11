@@ -78,6 +78,95 @@ impl Store {
         Ok(out)
     }
 
+    /// Create an empty room (folder in `originals/`); fails if it already exists.
+    /// Move an original to another surface of the same room and fix the annotations.
+    pub fn move_photo(
+        &self,
+        id: &str,
+        expected: u64,
+        from: &str,
+        to: &str,
+        file: &str,
+    ) -> Result<Room, Error> {
+        if !valid_surface(from) || !valid_surface(to) || from == to || !valid_name(file) {
+            return Err(Error::BadName);
+        }
+        self.update(id, expected, |room| {
+            let base = self.dir.join("originals").join(id);
+            let src = base.join(from).join(file);
+            if !src.is_file() {
+                return Err(Error::NotFound);
+            }
+            move_file(&src, &base.join(to).join(file))?;
+            if let Some(d) = room.detach_photo(from, file) {
+                room.surfaces
+                    .entry(to.into())
+                    .or_default()
+                    .details
+                    .entry(file.into())
+                    .or_insert(d);
+            }
+            Ok(())
+        })
+    }
+
+    /// Originals are never unlinked: a deleted photo goes to `trash/<time>/<room>/<surface>/`.
+    pub fn delete_photo(
+        &self,
+        id: &str,
+        expected: u64,
+        surface: &str,
+        file: &str,
+    ) -> Result<Room, Error> {
+        if !valid_surface(surface) || !valid_name(file) {
+            return Err(Error::BadName);
+        }
+        self.update(id, expected, |room| {
+            let src = self.dir.join("originals").join(id).join(surface).join(file);
+            if !src.is_file() {
+                return Err(Error::NotFound);
+            }
+            move_file(&src, &self.trash().join(id).join(surface).join(file))?;
+            room.detach_photo(surface, file);
+            Ok(())
+        })
+    }
+
+    /// Room folder and annotations go to `trash/<time>/`; backups of the JSON stay where they are.
+    pub fn delete_room(&self, id: &str) -> Result<(), Error> {
+        self.check_room(id)?;
+        let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        let t = self.trash();
+        fs::create_dir_all(&t)?;
+        fs::rename(self.dir.join("originals").join(id), t.join(id))?;
+        let json = self.dir.join("rooms").join(format!("{id}.json"));
+        if json.exists() {
+            fs::rename(json, t.join(format!("{id}.json")))?;
+        }
+        Ok(())
+    }
+
+    /// Fresh folder per operation: `trash/<epoch secs>_<nanos>` (unique, readable, sorts by time).
+    fn trash(&self) -> PathBuf {
+        let d = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let name = format!("{}_{:09}", d.as_secs(), d.subsec_nanos());
+        self.dir.join("trash").join(name)
+    }
+
+    pub fn create_room(&self, id: &str) -> Result<(), Error> {
+        if !valid_name(id) {
+            return Err(Error::BadName);
+        }
+        let root = self.dir.join("originals");
+        fs::create_dir_all(&root)?;
+        match fs::create_dir(root.join(id)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Error::Exists),
+            r => Ok(r?),
+        }
+    }
+
     /// Surface folder of a room for new originals; creates the room on first upload.
     pub fn upload_dir(&self, room: &str, surface: &str) -> Result<PathBuf, Error> {
         if !valid_name(room) || !valid_surface(surface) {
@@ -102,19 +191,40 @@ impl Store {
     }
 
     /// Save if `expected` matches the stored revision; returns the saved room with the bumped revision.
-    pub fn save(&self, id: &str, expected: u64, mut room: Room) -> Result<Room, Error> {
+    pub fn save(&self, id: &str, expected: u64, room: Room) -> Result<Room, Error> {
+        self.update(id, expected, |r| {
+            *r = room;
+            Ok(())
+        })
+    }
+
+    /// Load, check the revision, let `f` change the room (and the files that go with it), save.
+    /// Files are changed first: if the JSON write then fails, validation reports the stale
+    /// references, but no photo is lost.
+    fn update(
+        &self,
+        id: &str,
+        expected: u64,
+        f: impl FnOnce(&mut Room) -> Result<(), Error>,
+    ) -> Result<Room, Error> {
         self.check_room(id)?;
         let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
-        let current = self.load(id)?;
-        if current.revision != expected {
-            return Err(Error::Conflict(current.revision));
+        let mut room = self.load(id)?;
+        if room.revision != expected {
+            return Err(Error::Conflict(room.revision));
         }
+        f(&mut room)?;
+        self.write_room(id, expected, room)
+    }
+
+    /// `expected` is the revision currently on disk; the backup is named after it.
+    fn write_room(&self, id: &str, expected: u64, mut room: Room) -> Result<Room, Error> {
         let path = self.dir.join("rooms").join(format!("{id}.json"));
         fs::create_dir_all(path.parent().unwrap())?;
         if path.exists() {
             let bdir = self.dir.join("backups").join(id);
             fs::create_dir_all(&bdir)?;
-            fs::copy(&path, bdir.join(format!("{:010}.json", current.revision)))?;
+            fs::copy(&path, bdir.join(format!("{expected:010}.json")))?;
             prune(&bdir)?;
         }
         room.normalize();
@@ -126,6 +236,16 @@ impl Store {
         fs::rename(&tmp, &path)?;
         Ok(room)
     }
+}
+
+/// Move without ever overwriting the destination.
+fn move_file(src: &std::path::Path, dst: &std::path::Path) -> Result<(), Error> {
+    fs::create_dir_all(dst.parent().unwrap())?;
+    match fs::hard_link(src, dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(Error::Exists),
+        r => r?,
+    }
+    Ok(fs::remove_file(src)?)
 }
 
 fn prune(dir: &std::path::Path) -> Result<(), Error> {
@@ -164,6 +284,16 @@ mod tests {
     }
 
     #[test]
+    fn create_room_rejects_duplicates_and_bad_names() {
+        let (_t, s) = setup();
+        s.create_room("R02_Bad").unwrap();
+        assert_eq!(s.list_rooms().unwrap(), ["R01_Flur", "R02_Bad"]);
+        assert!(matches!(s.create_room("R02_Bad"), Err(Error::Exists)));
+        assert!(matches!(s.create_room("../x"), Err(Error::BadName)));
+        assert!(matches!(s.create_room(""), Err(Error::BadName)));
+    }
+
+    #[test]
     fn save_bumps_revision_backs_up_and_detects_conflict() {
         let (t, s) = setup();
         let r = s.load("R01_Flur").unwrap();
@@ -179,6 +309,104 @@ mod tests {
         assert_eq!(s.load("R01_Flur").unwrap().floor, "EG");
         assert!(t.path().join("backups/R01_Flur/0000000001.json").exists());
         assert!(!t.path().join("rooms/R01_Flur.json.tmp").exists());
+    }
+
+    fn room_with_photo(s: &Store) -> Room {
+        use crate::domain::{Detail, DetailArrow};
+        let mut r = s.load("R01_Flur").unwrap();
+        let sf = r.surfaces.entry("W1".into()).or_default();
+        let arrow = DetailArrow {
+            id: "x".into(),
+            from: [0., 0.],
+            to: [1., 1.],
+            label: "Riss".into(),
+        };
+        sf.details.insert(
+            "a.jpg".into(),
+            Detail {
+                arrows: vec![arrow],
+                note: String::new(),
+            },
+        );
+        s.save("R01_Flur", 0, r).unwrap()
+    }
+
+    #[test]
+    fn move_photo_moves_file_and_annotations() {
+        let (t, s) = setup();
+        let r = room_with_photo(&s);
+        let moved = s
+            .move_photo("R01_Flur", r.revision, "W1", "W3", "a.jpg")
+            .unwrap();
+        assert!(!t.path().join("originals/R01_Flur/W1/a.jpg").exists());
+        assert!(t.path().join("originals/R01_Flur/W3/a.jpg").exists());
+        assert!(moved.surfaces["W3"].details["a.jpg"].arrows[0].label == "Riss");
+        assert!(!moved.surfaces["W1"].details.contains_key("a.jpg"));
+        assert_eq!(moved.revision, r.revision + 1);
+        // stale revision, unknown file, same surface
+        assert!(matches!(
+            s.move_photo("R01_Flur", r.revision, "W3", "W1", "a.jpg"),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            s.move_photo("R01_Flur", moved.revision, "W1", "W2", "a.jpg"),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            s.move_photo("R01_Flur", moved.revision, "W3", "W3", "a.jpg"),
+            Err(Error::BadName)
+        ));
+    }
+
+    #[test]
+    fn move_never_overwrites() {
+        let (t, s) = setup();
+        fs::create_dir_all(t.path().join("originals/R01_Flur/W2")).unwrap();
+        fs::write(t.path().join("originals/R01_Flur/W2/a.jpg"), b"other").unwrap();
+        assert!(matches!(
+            s.move_photo("R01_Flur", 0, "W1", "W2", "a.jpg"),
+            Err(Error::Exists)
+        ));
+        assert_eq!(
+            fs::read(t.path().join("originals/R01_Flur/W2/a.jpg")).unwrap(),
+            b"other"
+        );
+        assert!(t.path().join("originals/R01_Flur/W1/a.jpg").exists());
+    }
+
+    #[test]
+    fn delete_goes_to_trash() {
+        let (t, s) = setup();
+        let r = room_with_photo(&s);
+        let after = s
+            .delete_photo("R01_Flur", r.revision, "W1", "a.jpg")
+            .unwrap();
+        assert!(!t.path().join("originals/R01_Flur/W1/a.jpg").exists());
+        assert!(!after.surfaces["W1"].details.contains_key("a.jpg"));
+        let trashed: Vec<_> = glob_files(&t.path().join("trash"));
+        assert_eq!(trashed.len(), 1);
+        assert!(trashed[0].ends_with("R01_Flur/W1/a.jpg"));
+
+        s.delete_room("R01_Flur").unwrap();
+        assert!(s.list_rooms().unwrap().is_empty());
+        assert!(!t.path().join("rooms/R01_Flur.json").exists());
+        assert!(
+            glob_files(&t.path().join("trash"))
+                .iter()
+                .any(|p| p.ends_with("R01_Flur.json"))
+        );
+    }
+
+    fn glob_files(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut out = vec![];
+        for e in fs::read_dir(dir).unwrap().flatten() {
+            if e.path().is_dir() {
+                out.extend(glob_files(&e.path()));
+            } else {
+                out.push(e.path());
+            }
+        }
+        out
     }
 
     #[test]

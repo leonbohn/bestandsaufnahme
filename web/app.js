@@ -94,52 +94,73 @@ async function save() {
     if (st.again && !st.conflict) { st.again = false; save(); }
   }
 }
+// Wait until all edits are on the server.
+async function flush() {
+  for (let i = 0; i < 100; i++) {
+    if (st.conflict) return false;
+    if (!st.dirty && !st.saving && !st.again) return true;
+    if (st.saving) await new Promise((r) => setTimeout(r, 100)); else await save();
+  }
+  return false;
+}
+
+// Changes that touch files and annotations happen on the server; afterwards adopt its room.
+async function serverChange(url, opts) {
+  if (!(await flush())) { alert('Die letzten Änderungen konnten nicht gespeichert werden, deshalb wurde nichts verändert.'); return false; }
+  const r = await fetch(url, { ...opts, headers: { ...opts.headers, 'if-match': String(st.room.revision) } });
+  if (!r.ok) {
+    const t = await r.text();
+    if (r.status === 409 && t.startsWith('revision')) {
+      st.conflict = true;
+      setStatus('Konflikt – bitte neu laden', true);
+      alert('Der Raum wurde zwischenzeitlich anderswo geändert. Bitte Seite neu laden.');
+    } else alert(r.status === 409 ? 'Dort gibt es schon eine Datei mit diesem Namen.' : 'Fehlgeschlagen: ' + t);
+    return false;
+  }
+  st.room = await r.json();
+  st.images = (await (await fetch('/api/rooms/' + enc(st.id))).json()).images;
+  return true;
+}
+
 addEventListener('beforeunload', (e) => {
   if (st && (st.dirty || st.saving)) e.preventDefault();
 });
 
-/* ---------- list page ---------- */
-async function showList() {
-  st = null;
-  const app = $('#app');
-  app.replaceChildren(h('div', { class: 'page' }, h('p', {}, 'Lade…')));
-  const [rooms, issues] = await Promise.all([
-    fetch('/api/rooms').then((r) => r.json()),
-    fetch('/api/validate').then((r) => r.json()),
-  ]);
-  const status = h('p', { class: 'muted' });
-  const input = h('input', {
-    type: 'file', webkitdirectory: true, multiple: true,
-    onchange: async (e) => { await uploadFolder([...e.target.files], status); showList(); },
+/* ---------- upload helpers ---------- */
+const isImage = (n) => /\.(jpe?g|png)$/i.test(n);
+
+// Flatten a dropped file/folder into [{ f, path }]; path is relative to the drop ("R01/W1/x.jpg").
+async function walk(entry, prefix) {
+  if (entry.isFile) {
+    return [{ f: await new Promise((ok, err) => entry.file(ok, err)), path: prefix + entry.name }];
+  }
+  const reader = entry.createReader(), out = [];
+  for (;;) { // readEntries returns batches until it returns []
+    const batch = await new Promise((ok, err) => reader.readEntries(ok, err));
+    if (!batch.length) break;
+    for (const e of batch) out.push(...(await walk(e, prefix + entry.name + '/')));
+  }
+  return out;
+}
+function droppedFiles(dt) {
+  // entries must be taken synchronously, the DataTransfer is emptied after the first await
+  const entries = [...dt.items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+  return Promise.all(entries.map((e) => walk(e, ''))).then((x) => x.flat());
+}
+function acceptFiles(el, onFiles) {
+  el.addEventListener('dragover', (e) => {
+    if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); el.classList.add('drop'); }
   });
-  app.replaceChildren(h('div', { class: 'page' },
-    h('h1', {}, 'Bauwerksdoku'),
-    h('p', {}, h('b', {}, 'Raumordner hochladen: '), input,
-      h('br'), h('span', { class: 'muted' }, 'Ordner mit Unterordnern W1–W4, D, B wählen. Der Ordnername wird zur Raum-ID (z. B. R01_Flur). Vorhandene Dateien werden übersprungen.')),
-    status,
-    h('table', {},
-      h('tr', {}, h('th', {}, 'Raum'), h('th', {}, 'Flächen mit Übersicht'), h('th', {}, 'Probleme')),
-      rooms.map((r) => {
-        const iss = issues[r.id] ?? [];
-        return h('tr', {},
-          h('td', {}, h('a', { href: '#/r/' + enc(r.id) }, r.id), ' ', h('span', { class: 'muted' }, r.name)),
-          h('td', {}, `${r.surfaces_with_overview} / 6`),
-          h('td', {}, iss.length
-            ? h('details', {}, h('summary', { class: 'bad' }, `${iss.length} Probleme`),
-              iss.map((i) => h('div', {}, `${i.surface}${i.file ? ' / ' + i.file : ''}: ${i.problem}`)))
-            : h('span', { class: 'muted' }, '–')));
-      })),
-    rooms.length ? null : h('p', { class: 'muted' }, 'Noch keine Räume.')));
+  el.addEventListener('dragleave', () => el.classList.remove('drop'));
+  el.addEventListener('drop', async (e) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault(); e.stopPropagation();
+    el.classList.remove('drop');
+    onFiles(await droppedFiles(e.dataTransfer));
+  });
 }
 
-async function uploadFolder(files, status) {
-  const jobs = [];
-  let skipped = 0;
-  for (const f of files) {
-    const p = f.webkitRelativePath.split('/');
-    if (p.length !== 3 || !SURFACES.includes(p[1]) || !/\.(jpe?g|png)$/i.test(p[2])) { skipped++; continue; }
-    jobs.push({ room: p[0], rel: p[1] + '/' + p[2], f });
-  }
+async function runUploads(jobs, status, skipped = 0) {
   const n = { ok: 0, exists: 0, fail: 0 };
   let next = 0;
   const worker = async () => {
@@ -155,8 +176,75 @@ async function uploadFolder(files, status) {
     }
   };
   await Promise.all([worker(), worker(), worker()]);
-  status.textContent = `Hochgeladen: ${n.ok}, schon vorhanden: ${n.exists}, Fehler: ${n.fail}, ignoriert (kein Bild/keine Fläche): ${skipped}`;
-  alert(status.textContent);
+  status.textContent = `Hochgeladen: ${n.ok}, schon vorhanden: ${n.exists}, Fehler: ${n.fail}` + (skipped ? `, ignoriert: ${skipped}` : '');
+}
+
+/* ---------- list page ---------- */
+async function showList(msg = '') {
+  st = null;
+  const app = $('#app');
+  app.replaceChildren(h('div', { class: 'page' }, h('p', {}, 'Lade…')));
+  const [rooms, issues] = await Promise.all([
+    fetch('/api/rooms').then((r) => r.json()),
+    fetch('/api/validate').then((r) => r.json()),
+  ]);
+  const status = h('p', { class: 'muted' }, msg);
+  // "R01_Flur/W1/IMG.jpg" uploads into room R01_Flur; anything else is ignored
+  const uploadFolders = async (items) => {
+    const jobs = [];
+    let skipped = 0;
+    for (const { f, path } of items) {
+      const p = path.split('/');
+      if (p.length !== 3 || !SURFACES.includes(p[1]) || !isImage(p[2])) skipped++;
+      else jobs.push({ room: p[0], rel: p[1] + '/' + p[2], f });
+    }
+    await runUploads(jobs, status, skipped);
+    showList(status.textContent);
+  };
+  const input = h('input', {
+    type: 'file', webkitdirectory: true, multiple: true,
+    onchange: (e) => uploadFolders([...e.target.files].map((f) => ({ f, path: f.webkitRelativePath }))),
+  });
+  const page = h('div', { class: 'page' },
+    h('h1', {}, 'Bauwerksdoku'),
+    h('p', {}, h('button', { onclick: () => newRoom(rooms) }, '+ Neuer Raum'),
+      ' ', h('span', { class: 'muted' }, 'Danach fügst du die Fotos pro Fläche per Drag & Drop hinzu.')),
+    h('p', {}, h('b', {}, 'Fertigen Raumordner hochladen: '), input,
+      h('br'), h('span', { class: 'muted' }, 'Oder Ordner auf diese Seite ziehen. Unterordner W1–W4, D, B; der Ordnername wird zur Raum-ID. Vorhandene Dateien werden übersprungen.')),
+    status,
+    h('table', {},
+      h('tr', {}, h('th', {}, 'Raum'), h('th', {}, 'Flächen mit Übersicht'), h('th', {}, 'Probleme'), h('th', {})),
+      rooms.map((r) => {
+        const iss = issues[r.id] ?? [];
+        return h('tr', {},
+          h('td', {}, h('a', { href: '#/r/' + enc(r.id) }, r.id), ' ', h('span', { class: 'muted' }, r.name)),
+          h('td', {}, `${r.surfaces_with_overview} / 6`),
+          h('td', {}, iss.length
+            ? h('details', {}, h('summary', { class: 'bad' }, `${iss.length} Probleme`),
+              iss.map((i) => h('div', {}, `${i.surface}${i.file ? ' / ' + i.file : ''}: ${i.problem}`)))
+            : h('span', { class: 'muted' }, '–')),
+          h('td', {}, h('button', { class: 'danger', onclick: () => deleteRoom(r.id) }, 'Löschen')));
+      })),
+    rooms.length ? null : h('p', { class: 'muted' }, 'Noch keine Räume.'));
+  acceptFiles(page, uploadFolders);
+  app.replaceChildren(page);
+}
+
+async function newRoom(rooms) {
+  const num = Math.max(0, ...rooms.map((r) => +(/^R(\d+)_/.exec(r.id)?.[1] ?? 0))) + 1;
+  const id = prompt('Raum-ID (die Nummer vorne bestimmt die Reihenfolge), z. B. R03_Küche', `R${String(num).padStart(2, '0')}_`)?.trim();
+  if (!id) return;
+  const r = await fetch('/api/rooms', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }) });
+  if (r.ok) location.hash = '#/r/' + enc(id);
+  else alert(r.status === 409 ? 'Diesen Raum gibt es schon.' : 'Ungültiger Name: ' + (await r.text()));
+}
+
+async function deleteRoom(id) {
+  const t = prompt(`Raum „${id}“ mit allen Fotos löschen?\nEr wird auf dem Server in den Papierkorb (trash/) verschoben.\nZur Bestätigung die Raum-ID eintippen:`);
+  if (t == null) return;
+  if (t.trim() !== id) { alert('Nicht gelöscht: Die ID stimmte nicht überein.'); return; }
+  const r = await fetch('/api/rooms/' + enc(id), { method: 'DELETE' });
+  showList(r.ok ? `Raum ${id} gelöscht (liegt im Papierkorb auf dem Server).` : 'Löschen fehlgeschlagen: ' + (await r.text()));
 }
 
 /* ---------- room page ---------- */
@@ -174,13 +262,28 @@ async function openRoom(id, surface, file) {
         h('b', {}, id),
         h('input', { value: st.room.name, placeholder: 'Name', oninput: (e) => { st.room.name = e.target.value; touch(); } }),
         h('input', { value: st.room.floor, placeholder: 'Geschoss', size: 6, oninput: (e) => { st.room.floor = e.target.value; touch(); } }),
+        h('span', { id: 'upmsg', class: 'muted' }),
         h('span', { id: 'status' }, 'gespeichert')),
       h('div', { id: 'tabs' }),
       h('div', { id: 'main' }, h('div', { id: 'thumbs' }),
         h('div', { id: 'stage' }, h('div', { id: 'bar' }), h('div', { id: 'canvas' })),
         h('div', { id: 'side' }))));
+  acceptFiles($('#stage'), (items) => uploadTo(st.surface, items));
+  acceptFiles($('#thumbs'), (items) => uploadTo(st.surface, items));
   renderStage();
   renderAll();
+}
+
+async function uploadTo(surface, items) {
+  const id = st.id, msg = $('#upmsg');
+  const jobs = items.filter((i) => isImage(i.f.name)).map((i) => ({ room: id, rel: surface + '/' + i.f.name, f: i.f }));
+  if (!jobs.length) { msg.textContent = 'Keine Bilder (jpg/png) erkannt.'; return; }
+  await runUploads(jobs, msg, items.length - jobs.length);
+  if (!st || st.id !== id) return; // left the room meanwhile
+  const r = await fetch('/api/rooms/' + enc(id));
+  if (r.ok) st.images = (await r.json()).images; // keep st.room: it has unsaved edits and the revision
+  if (surface !== st.surface || !st.file) go(surface);
+  else renderAll();
 }
 
 function go(surface, file) {
@@ -201,6 +304,20 @@ function renderTabs() {
     class: (s === st.surface ? 'active ' : '') + (st.room.surfaces[s]?.overviews?.length ? 'has-ov' : ''),
     title: `Taste ${i + 1}`, onclick: () => go(s),
   }, `${s} (${(st.images[s] ?? []).length})`)));
+  document.querySelectorAll('#tabs button').forEach((b, i) => {
+    acceptFiles(b, (items) => uploadTo(SURFACES[i], items));
+    b.addEventListener('dragover', (e) => {
+      if (e.dataTransfer.types.includes('text/x-bea-photo')) { e.preventDefault(); b.classList.add('drop'); }
+    });
+    b.addEventListener('dragleave', () => b.classList.remove('drop'));
+    b.addEventListener('drop', (e) => {
+      const f = e.dataTransfer.getData('text/x-bea-photo');
+      if (!f) return;
+      e.preventDefault();
+      b.classList.remove('drop');
+      movePhoto(f, SURFACES[i]);
+    });
+  });
 }
 
 function renderThumbs() {
@@ -211,7 +328,8 @@ function renderThumbs() {
     const no = detailNo(sf, im.file);
     const cls = ['thumb', isO ? 'ov' : no ? 'det' : '', im.file === st.file ? 'cur' : ''].join(' ');
     return h('div', {
-      class: cls, title: im.file,
+      class: cls, title: im.file, draggable: 'true',
+      ondragstart: (e) => e.dataTransfer.setData('text/x-bea-photo', im.file),
       onclick: () => (isOv() && st.sel && !isO ? assign(im.file) : go(st.surface, im.file)),
       ondblclick: () => go(st.surface, im.file),
     }, h('img', { src: `/img/thumb/${im.thumb}.jpg`, loading: 'lazy', draggable: 'false' }),
@@ -222,8 +340,19 @@ function renderThumbs() {
 function renderBar() {
   const bar = $('#bar');
   bar.replaceChildren();
+  const pick = h('input', {
+    type: 'file', multiple: true, accept: 'image/jpeg,image/png', hidden: true,
+    onchange: (e) => uploadTo(st.surface, [...e.target.files].map((f) => ({ f, path: f.name }))),
+  });
+  bar.append(pick, h('button', { onclick: () => pick.click() }, 'Fotos hinzufügen'));
   if (!st.file) return;
   bar.append(h('b', {}, st.file));
+  bar.append(h('span', { class: 'photo-actions' },
+    h('select', {
+      title: 'Foto in eine andere Fläche verschieben (oder Thumbnail auf einen Tab ziehen)',
+      onchange: (e) => { const to = e.target.value; e.target.value = ''; if (to) movePhoto(st.file, to); },
+    }, h('option', { value: '' }, 'Verschieben nach…'), SURFACES.filter((x) => x !== st.surface).map((x) => h('option', { value: x }, x))),
+    h('button', { class: 'danger', onclick: () => deletePhoto(st.file) }, 'Foto löschen')));
   if (isOv()) {
     const i = ovs().indexOf(ovCur());
     bar.append(h('span', { class: 'muted' }, 'Übersicht · Pfeil markieren, dann Thumbnail anklicken = Detail zuordnen'),
@@ -236,6 +365,23 @@ function renderBar() {
     bar.append(h('button', { onclick: addOverview }, 'Als Übersicht setzen'));
     if (!detailNo(surf(), st.file)) bar.append(h('span', { class: 'bad' }, 'keinem Übersichtspfeil zugeordnet'));
   }
+}
+
+async function movePhoto(file, to) {
+  if (to === st.surface) return;
+  const o = ovs().find((x) => x.file === file);
+  const warn = o?.arrows.length ? '\nAchtung: Das ist eine Übersicht, ihre Pfeile gehen verloren.'
+    : detailNo(surf(), file) ? '\nDie Zuordnung zum Übersichtspfeil wird gelöst.' : '';
+  if (!confirm(`„${file}“ nach ${to} verschieben?${warn}`)) return;
+  const ok = await serverChange(`/api/rooms/${enc(st.id)}/move`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ file, from: st.surface, to }),
+  });
+  if (ok) go(st.surface, file === st.file ? null : st.file);
+}
+
+async function deletePhoto(file) {
+  if (!confirm(`„${file}“ löschen?\nDas Foto wird auf dem Server in den Papierkorb (trash/) verschoben. Seine Pfeile und Texte gehen aus dem Raum verloren.`)) return;
+  if (await serverChange(`/api/rooms/${enc(st.id)}/photos/${enc(st.surface)}/${enc(file)}`, { method: 'DELETE', headers: {} })) go(st.surface);
 }
 
 function addOverview() {
@@ -315,7 +461,7 @@ function renderStage() {
   c.replaceChildren();
   svg = null;
   const im = curImg();
-  if (!im) { c.append(h('p', { class: 'muted' }, 'Keine Bilder in dieser Fläche. Auf der Raumliste einen Ordner hochladen.')); return; }
+  if (!im) { c.append(h('p', { class: 'muted' }, `Keine Bilder in ${st.surface}. Fotos hierher ziehen (oder auf einen Tab) oder „Fotos hinzufügen“ wählen.`)); return; }
   dim = { w: im.width, h: im.height };
   svg = sv('svg', { viewBox: `0 0 ${dim.w} ${dim.h}` });
   svg.addEventListener('pointerdown', onDown);

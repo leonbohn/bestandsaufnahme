@@ -92,6 +92,21 @@ impl Room {
     }
 }
 
+impl Room {
+    /// Take a photo out of a surface's annotations: drops its overview (with the arrows on it),
+    /// unlinks overview arrows pointing at it and returns its detail data.
+    pub fn detach_photo(&mut self, surface: &str, file: &str) -> Option<Detail> {
+        let s = self.surfaces.get_mut(surface)?;
+        s.overviews.retain(|o| o.file != file);
+        for a in s.overviews.iter_mut().flat_map(|o| o.arrows.iter_mut()) {
+            if a.detail.as_deref() == Some(file) {
+                a.detail = None;
+            }
+        }
+        s.details.remove(file)
+    }
+}
+
 impl Surface {
     /// Number of a detail image = 1-based position of the first overview arrow pointing at it,
     /// counted across all overviews in order.
@@ -262,6 +277,20 @@ mod tests {
         assert_eq!(r.schema, SCHEMA);
         assert_eq!(r.surfaces["W1"].overviews[0].file, "o.jpg");
         assert!(!serde_json::to_string(&r).unwrap().contains("\"overview\""));
+    }
+
+    #[test]
+    fn detach_photo_unlinks_everything() {
+        let mut room = Room::new("X");
+        room.surfaces.insert("W1".into(), surface());
+        let d = room.detach_photo("W1", "b.jpg").unwrap();
+        assert_eq!(d.arrows.len(), 2);
+        let s = &room.surfaces["W1"];
+        assert!(!s.details.contains_key("b.jpg") && s.detail_number("b.jpg").is_none());
+        assert_eq!(s.overviews[0].arrows[1].detail, None);
+        room.detach_photo("W1", "o.jpg"); // the overview itself
+        assert!(room.surfaces["W1"].overviews.is_empty());
+        assert!(room.detach_photo("W9", "x.jpg").is_none());
     }
 
     #[test]

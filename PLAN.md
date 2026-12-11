@@ -231,4 +231,4 @@ Es ist kein HEIC dabei. Entweder mit Digitalkamera oder mit Pixel 9 Pro aufgenom
 - Code und JSON-Felder auf Englisch, UI-Texte auf Deutsch.
 - Domänenlogik (Nummerierung, Validierung, Pfadprüfung) in einem eigenen Modul ohne axum-Abhängigkeit, mit Unit-Tests.
 - Frontend ohne Abhängigkeiten.
-- Originale werden vom Code niemals verändert oder gelöscht.
+- Originale werden vom Code nie überschrieben und nie endgültig gelöscht. Verschieben (zwischen Flächen) und Löschen (Foto oder Raum) gehen über `trash/<Zeit>/…` bzw. einen Rename ohne Überschreiben; den Papierkorb leert nur ein Mensch auf dem Server. Der Server verschiebt dabei die Annotationen mit (`POST …/move`, `DELETE …/photos/{surface}/{file}`, `DELETE …/rooms/{room}`).

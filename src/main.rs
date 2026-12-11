@@ -153,18 +153,62 @@ async fn img(
         .into_response())
 }
 
+fn if_match(h: &HeaderMap) -> Result<u64, Error> {
+    h.get("if-match")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim_matches('"').parse().ok())
+        .ok_or(Error::BadName)
+}
+
 async fn put_room(
     State(s): State<App>,
     Path(id): Path<String>,
     h: HeaderMap,
     Json(r): Json<Room>,
 ) -> Result<Json<Room>, Error> {
-    let expected = h
-        .get("if-match")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim_matches('"').parse().ok())
-        .ok_or(Error::BadName)?;
+    let expected = if_match(&h)?;
     blocking(move || s.store.save(&id, expected, r).map(Json)).await
+}
+
+#[derive(serde::Deserialize)]
+struct MoveReq {
+    file: String,
+    from: String,
+    to: String,
+}
+
+async fn move_photo(
+    State(s): State<App>,
+    Path(id): Path<String>,
+    h: HeaderMap,
+    Json(r): Json<MoveReq>,
+) -> Result<Json<Room>, Error> {
+    let expected = if_match(&h)?;
+    blocking(move || {
+        s.store
+            .move_photo(&id, expected, &r.from, &r.to, &r.file)
+            .map(Json)
+    })
+    .await
+}
+
+async fn delete_photo(
+    State(s): State<App>,
+    Path((id, surface, file)): Path<(String, String, String)>,
+    h: HeaderMap,
+) -> Result<Json<Room>, Error> {
+    let expected = if_match(&h)?;
+    blocking(move || {
+        s.store
+            .delete_photo(&id, expected, &surface, &file)
+            .map(Json)
+    })
+    .await
+}
+
+async fn delete_room(State(s): State<App>, Path(id): Path<String>) -> Result<StatusCode, Error> {
+    blocking(move || s.store.delete_room(&id)).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn issues(State(s): State<App>) -> Result<Json<BTreeMap<String, Vec<Issue>>>, Error> {
@@ -199,6 +243,16 @@ async fn frontend(uri: axum::http::Uri) -> Response {
         _ => "application/octet-stream",
     };
     ([(CONTENT_TYPE, ct), (CACHE_CONTROL, "no-cache")], f.data).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct NewRoom {
+    id: String,
+}
+
+async fn create_room(State(s): State<App>, Json(r): Json<NewRoom>) -> Result<StatusCode, Error> {
+    blocking(move || s.store.create_room(r.id.trim())).await?;
+    Ok(StatusCode::CREATED)
 }
 
 fn is_image(name: &str) -> bool {
@@ -252,8 +306,16 @@ async fn upload(
 
 fn router(s: App) -> Router {
     Router::new()
-        .route("/api/rooms", get(rooms))
-        .route("/api/rooms/{room}", get(room).put(put_room))
+        .route("/api/rooms", get(rooms).post(create_room))
+        .route(
+            "/api/rooms/{room}",
+            get(room).put(put_room).delete(delete_room),
+        )
+        .route("/api/rooms/{room}/move", post(move_photo))
+        .route(
+            "/api/rooms/{room}/photos/{surface}/{file}",
+            axum::routing::delete(delete_photo),
+        )
         .route("/api/validate", get(issues))
         .route("/img/{variant}/{key}", get(img))
         .route(
