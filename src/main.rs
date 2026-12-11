@@ -63,6 +63,7 @@ struct RoomInfo {
     name: String,
     surfaces_with_overview: usize,
     surfaces_missing: usize,
+    surfaces_disabled: usize,
     issues: usize,
 }
 
@@ -92,11 +93,17 @@ async fn rooms(State(s): State<App>) -> Result<Json<Vec<RoomInfo>>, Error> {
                 let surfaces_with_overview = room
                     .surfaces
                     .values()
-                    .filter(|x| !x.overviews.is_empty())
+                    .filter(|x| !x.disabled && !x.overviews.is_empty())
                     .count();
-                let surfaces_missing = room.surfaces.values().filter(|x| x.missing).count();
+                let surfaces_missing = room
+                    .surfaces
+                    .values()
+                    .filter(|x| x.missing && !x.disabled)
+                    .count();
+                let surfaces_disabled = room.surfaces.values().filter(|x| x.disabled).count();
                 Ok(RoomInfo {
                     surfaces_missing,
+                    surfaces_disabled,
                     name: room.name,
                     id,
                     surfaces_with_overview,
@@ -295,16 +302,20 @@ async fn start_export(
 }
 
 async fn export_status(State(s): State<App>, Path(job): Path<String>) -> Result<Json<Job>, Error> {
-    s.jobs.get(&job).map(Json).ok_or(Error::NotFound)
+    s.jobs.find(&s.store, &job).map(Json).ok_or(Error::NotFound)
+}
+
+async fn export_list(State(s): State<App>) -> Result<Json<Vec<export::Past>>, Error> {
+    blocking(move || Ok(Json(export::list(&s.store)))).await
 }
 
 async fn export_file(State(s): State<App>, Path(job): Path<String>) -> Result<Response, Error> {
+    // `find` only accepts known jobs or 16 hex digits, so `job` is never a user-chosen path
     let j = s
         .jobs
-        .get(&job)
+        .find(&s.store, &job)
         .filter(|j| j.state == "done")
         .ok_or(Error::NotFound)?;
-    // `job` is a key of the job map, so it is a generated hex id, never a user-chosen path
     let bytes = tokio::fs::read(export::pdf_path(&s.store, &job)).await?;
     let disposition = format!(
         "attachment; filename=\"{}\"",
@@ -382,7 +393,7 @@ fn router(s: App) -> Router {
             axum::routing::delete(delete_photo),
         )
         .route("/api/validate", get(issues))
-        .route("/api/export", post(start_export))
+        .route("/api/export", post(start_export).get(export_list))
         .route("/api/export/{job}", get(export_status))
         .route("/api/export/{job}/file", get(export_file))
         .route("/img/{variant}/{key}", get(img))

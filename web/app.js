@@ -33,7 +33,7 @@ const ovCur = () => ovs().find((o) => o.file === st.file);
 const isOv = () => !!ovCur();
 const imgs = () => st.images[st.surface] ?? [];
 const curImg = () => imgs().find((i) => i.file === st.file);
-const ensureSurf = () => (st.room.surfaces[st.surface] ??= { overviews: [], details: {}, missing: false });
+const ensureSurf = () => (st.room.surfaces[st.surface] ??= { overviews: [], details: {}, missing: false, disabled: false });
 // Numbers continue across a surface's overviews, in overview order.
 const detailNo = (sf, file) => {
   const i = (sf?.overviews ?? []).flatMap((o) => o.arrows).findIndex((a) => a.detail === file);
@@ -184,9 +184,10 @@ async function showList(msg = '') {
   st = null;
   const app = $('#app');
   app.replaceChildren(h('div', { class: 'page' }, h('p', {}, 'Lade…')));
-  const [rooms, issues] = await Promise.all([
+  const [rooms, issues, exports] = await Promise.all([
     fetch('/api/rooms').then((r) => r.json()),
     fetch('/api/validate').then((r) => r.json()),
+    fetch('/api/export').then((r) => r.json()),
   ]);
   const status = h('p', { class: 'muted' }, msg);
   // "R01_Flur/W1/IMG.jpg" uploads into room R01_Flur; anything else is ignored
@@ -219,14 +220,23 @@ async function showList(msg = '') {
         const iss = issues[r.id] ?? [];
         return h('tr', {},
           h('td', {}, h('a', { href: '#/r/' + enc(r.id) }, r.id), ' ', h('span', { class: 'muted' }, r.name)),
-          h('td', {}, `${r.surfaces_with_overview} / ${6 - r.surfaces_missing}`, r.surfaces_missing ? h('span', { class: 'muted' }, ` (${r.surfaces_missing} fehlend)`) : null),
+          h('td', {}, `${r.surfaces_with_overview} / ${6 - r.surfaces_missing - r.surfaces_disabled}`,
+            r.surfaces_missing || r.surfaces_disabled ? h('span', { class: 'muted' }, ` (${[r.surfaces_missing && r.surfaces_missing + ' fehlend', r.surfaces_disabled && r.surfaces_disabled + ' aus'].filter(Boolean).join(', ')})`) : null),
           h('td', {}, iss.length
             ? h('details', {}, h('summary', { class: 'bad' }, `${iss.length} Probleme`),
               iss.map((i) => h('div', {}, `${i.surface}${i.file ? ' / ' + i.file : ''}: ${i.problem}`)))
             : h('span', { class: 'muted' }, '–')),
           h('td', {}, h('button', { onclick: () => exportPdf([r.id], status) }, 'PDF'), ' ', h('button', { class: 'danger', onclick: () => deleteRoom(r.id) }, 'Löschen')));
       })),
-    rooms.length ? null : h('p', { class: 'muted' }, 'Noch keine Räume.'));
+    rooms.length ? null : h('p', { class: 'muted' }, 'Noch keine Räume.'),
+    h('h2', {}, 'Bisherige PDF-Exporte'),
+    exports.length ? h('table', {},
+      h('tr', {}, h('th', {}, 'Erstellt'), h('th', {}, 'Räume'), h('th', {}, 'Größe'), h('th', {})),
+      exports.map((x) => h('tr', {},
+        h('td', {}, new Date(x.created * 1000).toLocaleString('de-DE')),
+        h('td', { title: x.rooms.join(', ') }, x.rooms.length <= 3 ? x.rooms.join(', ') : `${x.rooms.length} Räume`),
+        h('td', {}, `${(x.size / 1048576).toFixed(1)} MB`),
+        h('td', {}, h('a', { href: `/api/export/${x.id}/file` }, 'Herunterladen'))))) : h('p', { class: 'muted' }, 'Noch keine Exporte.'));
   acceptFiles(page, uploadFolders);
   app.replaceChildren(page);
 }
@@ -318,9 +328,9 @@ function renderAll() {
 
 function renderTabs() {
   $('#tabs').replaceChildren(...SURFACES.map((s, i) => h('button', {
-    class: (s === st.surface ? 'active ' : '') + (st.room.surfaces[s]?.overviews?.length ? 'has-ov ' : '') + (st.room.surfaces[s]?.missing ? 'missing' : ''),
+    class: (s === st.surface ? 'active ' : '') + (st.room.surfaces[s]?.overviews?.length ? 'has-ov ' : '') + (st.room.surfaces[s]?.missing ? 'missing ' : '') + (st.room.surfaces[s]?.disabled ? 'disabled' : ''),
     title: `Taste ${i + 1}`, onclick: () => go(s),
-  }, st.room.surfaces[s]?.missing ? `${s} ✕` : `${s} (${(st.images[s] ?? []).length})`)));
+  }, st.room.surfaces[s]?.disabled ? `${s} ⊘` : st.room.surfaces[s]?.missing ? `${s} ✕` : `${s} (${(st.images[s] ?? []).length})`)));
   document.querySelectorAll('#tabs button').forEach((b, i) => {
     acceptFiles(b, (items) => uploadTo(SURFACES[i], items));
     b.addEventListener('dragover', (e) => {
@@ -365,8 +375,12 @@ function renderBar() {
   bar.append(pick, h('button', { onclick: () => pick.click() }, 'Fotos hinzufügen'),
     h('label', { class: 'missing-toggle', title: 'Es gibt hier keine Trennwand (offene Raumzone)' },
       h('input', { type: 'checkbox', checked: !!surf()?.missing, onchange: (e) => { ensureSurf().missing = e.target.checked; touch(); renderAll(); } }),
-      ` ${name} fehlt`));
-  if (surf()?.missing) bar.append(h('span', { class: 'muted' }, 'Im PDF: „Keine Wand vorhanden (offene Raumzone)“'));
+      ` ${name} fehlt`),
+    h('label', { class: 'missing-toggle', title: 'Fläche ist nicht relevant: nicht im PDF, nicht in der Prüfung und nicht in der Zählung' },
+      h('input', { type: 'checkbox', checked: !!surf()?.disabled, onchange: (e) => { ensureSurf().disabled = e.target.checked; touch(); renderAll(); } }),
+      ' nicht im PDF'));
+  if (surf()?.disabled) bar.append(h('span', { class: 'muted' }, 'Diese Fläche wird ausgelassen'));
+  if (surf()?.missing && !surf()?.disabled) bar.append(h('span', { class: 'muted' }, 'Im PDF: „Keine Wand vorhanden (offene Raumzone)“'));
   if (!st.file) return;
   bar.append(h('b', {}, st.file));
   bar.append(h('span', { class: 'photo-actions' },
@@ -455,21 +469,26 @@ function renderSide() {
     side.append(h('div', { class: 'arrow' + (a.id === st.sel ? ' sel' : ''), 'data-id': a.id, onclick: () => select(a.id) },
       h('div', { class: 'row' },
         h('span', { class: 'no' }, numberOf(i)),
-        h('input', {
-          type: 'text', value: a.label ?? '', placeholder: isOv() ? 'Text (falls ohne Detail)' : 'Beschreibung',
-          oninput: (e) => { a.label = e.target.value; touch(); },
+        h('textarea', {
+          rows: 1, placeholder: (isOv() ? 'Text (falls ohne Detail)' : 'Beschreibung') + ' · Umschalt+Enter = neue Zeile',
+          oninput: (e) => { a.label = e.target.value; autosize(e.target); touch(); },
           onfocus: () => select(a.id),
-          onkeydown: (e) => { if (e.key === 'Enter' || e.key === 'Escape') e.target.blur(); },
-        }),
+          onkeydown: (e) => {
+            if (e.key === 'Escape' || (e.key === 'Enter' && !e.shiftKey)) { e.preventDefault(); e.target.blur(); }
+          },
+        }, a.label ?? ''),
         h('button', { title: 'nach oben', disabled: i === 0, onclick: move(-1) }, '↑'),
         h('button', { title: 'nach unten', disabled: i === list.length - 1, onclick: move(1) }, '↓'),
         h('button', { title: 'löschen', onclick: () => { arrowsW().splice(i, 1); st.sel = null; touch(); renderAll(); } }, '✕')),
       isOv() ? h('div', { class: 'detail' }, a.detail
-        ? [`→ ${a.detail} `, h('button', { onclick: () => go(st.surface, a.detail) }, 'öffnen'),
+        ? [h('a', { href: '#', class: 'detail-link', onclick: (e) => { e.preventDefault(); go(st.surface, a.detail); } }, `→ ${a.detail}`), ' ',
           h('button', { onclick: () => { a.detail = null; touch(); renderAll(); } }, 'lösen')]
         : h('em', { class: 'muted' }, 'Kein Detail – Pfeil markiert lassen und Thumbnail anklicken')) : null));
   });
+  side.querySelectorAll('textarea').forEach(autosize); // needs the elements in the DOM
 }
+
+const autosize = (el) => { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'; };
 
 function select(id) {
   st.sel = id;
@@ -570,7 +589,7 @@ function onUp() {
     }
     touch();
     renderAll();
-    document.querySelector('#side .arrow.sel input')?.focus();
+    document.querySelector('#side .arrow.sel textarea')?.focus();
   } else if (d.moved) touch();
 }
 

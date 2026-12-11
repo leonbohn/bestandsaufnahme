@@ -29,6 +29,9 @@ pub struct Surface {
     /// The wall does not exist (open room zone without a partition): nothing to document.
     #[serde(default)]
     pub missing: bool,
+    /// Not part of the documentation at all (e.g. irrelevant floor): not validated, not exported.
+    #[serde(default)]
+    pub disabled: bool,
     /// Schema 1 had a single overview; read only, folded into `overviews` by `Room::normalize`.
     #[serde(default, skip_serializing)]
     pub(crate) overview: Option<Overview>,
@@ -172,6 +175,9 @@ pub fn validate(room: &Room, files: &BTreeMap<String, Vec<String>>) -> Vec<Issue
             add(s, None, "unbekannte Fläche");
             continue;
         }
+        if surf.disabled {
+            continue;
+        }
         if surf.overviews.is_empty() {
             if !surf.missing {
                 add(s, None, "Fläche ohne Übersicht");
@@ -309,6 +315,13 @@ mod tests {
             },
         );
         room.surfaces.insert("W3".into(), Surface::default());
+        room.surfaces.insert(
+            "B".into(),
+            Surface {
+                disabled: true,
+                ..Default::default()
+            },
+        );
         let issues = validate(&room, &BTreeMap::new());
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].surface, "W3");

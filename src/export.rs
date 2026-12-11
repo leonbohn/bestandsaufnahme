@@ -4,7 +4,7 @@ use crate::{
     domain::{Room, SURFACES},
     store::{Error, Store},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -25,6 +25,70 @@ pub struct Job {
     pub filename: Option<String>,
 }
 
+/// Written next to the PDF (`exports/<id>.json`) so past exports survive restarts.
+#[derive(Serialize, Deserialize)]
+struct Meta {
+    created: u64,
+    rooms: Vec<String>,
+    filename: String,
+}
+
+#[derive(Serialize)]
+pub struct Past {
+    id: String,
+    created: u64,
+    rooms: Vec<String>,
+    filename: String,
+    size: u64,
+}
+
+fn is_job_id(s: &str) -> bool {
+    s.len() == 16 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+pub fn pdf_path(store: &Store, job: &str) -> PathBuf {
+    store.dir().join("exports").join(format!("{job}.pdf"))
+}
+
+fn meta_path(store: &Store, job: &str) -> PathBuf {
+    store.dir().join("exports").join(format!("{job}.json"))
+}
+
+fn read_meta(store: &Store, id: &str) -> Option<Meta> {
+    if !is_job_id(id) {
+        return None;
+    }
+    serde_json::from_slice(&fs::read(meta_path(store, id)).ok()?).ok()
+}
+
+/// All finished exports, newest first.
+pub fn list(store: &Store) -> Vec<Past> {
+    let Ok(rd) = fs::read_dir(store.dir().join("exports")) else {
+        return vec![];
+    };
+    let mut out: Vec<Past> = rd
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension()? != "json" {
+                return None;
+            }
+            let id = p.file_stem()?.to_str()?.to_string();
+            let m = read_meta(store, &id)?;
+            let size = fs::metadata(pdf_path(store, &id)).ok()?.len();
+            Some(Past {
+                id,
+                created: m.created,
+                rooms: m.rooms,
+                filename: m.filename,
+                size,
+            })
+        })
+        .collect();
+    out.sort_by_key(|p| std::cmp::Reverse(p.created));
+    out
+}
+
 #[derive(Default)]
 pub struct Jobs {
     map: Mutex<HashMap<String, Job>>,
@@ -32,7 +96,7 @@ pub struct Jobs {
 }
 
 impl Jobs {
-    pub fn get(&self, id: &str) -> Option<Job> {
+    fn get(&self, id: &str) -> Option<Job> {
         self.map
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -47,6 +111,18 @@ impl Jobs {
             .insert(id.into(), job);
     }
 
+    /// Running/finished job from memory, or a finished export of an earlier run of the server.
+    pub fn find(&self, store: &Store, id: &str) -> Option<Job> {
+        self.get(id).or_else(|| {
+            let m = read_meta(store, id)?;
+            pdf_path(store, id).is_file().then_some(Job {
+                state: "done",
+                error: None,
+                filename: Some(m.filename),
+            })
+        })
+    }
+
     /// Start an export in the background and return the job id.
     pub fn start(
         self: &Arc<Self>,
@@ -55,11 +131,12 @@ impl Jobs {
         ids: Vec<String>,
     ) -> String {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
+        let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let id = blake3::hash(format!("{n}-{nanos}").as_bytes()).to_hex()[..16].to_string();
+            .unwrap_or_default();
+        let id =
+            blake3::hash(format!("{n}-{}", now.as_nanos()).as_bytes()).to_hex()[..16].to_string();
+        let created = now.as_secs();
         self.set(
             &id,
             Job {
@@ -70,8 +147,19 @@ impl Jobs {
         );
         let (jobs, job_id) = (self.clone(), id.clone());
         tokio::spawn(async move {
-            let name = download_name(&ids);
-            let result = run(&store, &cache, &job_id, &ids).await;
+            let name = download_name(&ids, created);
+            let result = run(&store, &cache, &job_id, &ids).await.and_then(|()| {
+                let meta = Meta {
+                    created,
+                    rooms: ids.clone(),
+                    filename: name.clone(),
+                };
+                fs::write(
+                    meta_path(&store, &job_id),
+                    serde_json::to_vec(&meta).unwrap(),
+                )
+                .map_err(|e| e.to_string())
+            });
             let job = match result {
                 Ok(()) => Job {
                     state: "done",
@@ -93,11 +181,22 @@ impl Jobs {
     }
 }
 
-pub fn pdf_path(store: &Store, job: &str) -> PathBuf {
-    store.dir().join("exports").join(format!("{job}.pdf"))
+/// UTC "YYYY-MM-DD_HHMM" (days-to-civil algorithm by H. Hinnant).
+fn stamp(secs: u64) -> String {
+    let z = (secs / 86400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let t = secs % 86400;
+    format!("{y:04}-{m:02}-{d:02}_{:02}{:02}", t / 3600, t % 3600 / 60)
 }
 
-fn download_name(ids: &[String]) -> String {
+fn download_name(ids: &[String], created: u64) -> String {
     let ascii = |s: &str| {
         s.chars()
             .map(|c| {
@@ -109,9 +208,10 @@ fn download_name(ids: &[String]) -> String {
             })
             .collect::<String>()
     };
+    let at = stamp(created);
     match ids {
-        [one] => format!("Bestandsaufnahme_{}.pdf", ascii(one)),
-        _ => "Bestandsaufnahme.pdf".into(),
+        [one] => format!("Bestandsaufnahme_{}_{at}.pdf", ascii(one)),
+        _ => format!("Bestandsaufnahme_{at}.pdf"),
     }
 }
 
@@ -185,6 +285,7 @@ pub async fn build_report(
     work: &Path,
 ) -> Result<Value, Error> {
     let mut n = 0;
+    let mut detail_count = 0;
     let mut rooms = vec![];
     for id in ids {
         let room: Room = store.load(id)?;
@@ -192,26 +293,9 @@ pub async fn build_report(
         let has = |s: &str, f: &str| files.get(s).is_some_and(|v| v.iter().any(|x| x == f));
         let mut surfaces = vec![];
         for key in SURFACES {
-            let Some(sf) = room.surfaces.get(key) else {
+            let Some(sf) = room.surfaces.get(key).filter(|s| !s.disabled) else {
                 continue;
             };
-            let mut overviews = vec![];
-            let mut no = 0;
-            for o in sf.overviews.iter().filter(|o| has(key, &o.file)) {
-                let mut p = photo(cache, work, &mut n, id, key, &o.file).await?;
-                let mut arrows = vec![];
-                for a in &o.arrows {
-                    no += 1;
-                    let target = a
-                        .detail
-                        .as_deref()
-                        .and_then(|d| sf.detail_number(d))
-                        .map_or(String::new(), |d| format!("Detail {d}"));
-                    arrows.push(json!({ "no": no.to_string(), "from": a.from, "to": a.to, "text": a.label, "target": target }));
-                }
-                p["arrows"] = Value::Array(arrows);
-                overviews.push(p);
-            }
             // details in number order; unreferenced ones last, marked "?"
             let mut details: Vec<_> = sf
                 .details
@@ -220,6 +304,32 @@ pub async fn build_report(
                 .map(|(f, d)| (sf.detail_number(f), f, d))
                 .collect();
             details.sort_by_key(|(no, f, _)| (no.unwrap_or(usize::MAX), (*f).clone()));
+            // every detail page gets a unique label so legends can link to it
+            let page_ids: HashMap<&String, String> = details
+                .iter()
+                .map(|(_, f, _)| {
+                    detail_count += 1;
+                    (*f, format!("d{detail_count}"))
+                })
+                .collect();
+
+            let mut overviews = vec![];
+            let mut no = 0;
+            for o in sf.overviews.iter().filter(|o| has(key, &o.file)) {
+                let mut p = photo(cache, work, &mut n, id, key, &o.file).await?;
+                let mut arrows = vec![];
+                for a in &o.arrows {
+                    no += 1;
+                    let detail = a.detail.as_ref();
+                    let target = detail
+                        .and_then(|d| sf.detail_number(d))
+                        .map_or(String::new(), |d| format!("Detail {d}"));
+                    let target_id = detail.and_then(|d| page_ids.get(d));
+                    arrows.push(json!({ "no": no.to_string(), "from": a.from, "to": a.to, "text": a.label, "target": target, "target_id": target_id }));
+                }
+                p["arrows"] = Value::Array(arrows);
+                overviews.push(p);
+            }
             let mut dv = vec![];
             for (dno, file, d) in details {
                 let label = dno.map_or("?".to_string(), |x| x.to_string());
@@ -228,6 +338,7 @@ pub async fn build_report(
                     .map(|(i, a)| json!({ "no": format!("{label}.{}", i + 1), "from": a.from, "to": a.to, "text": a.label }))
                     .collect();
                 p["no"] = label.into();
+                p["id"] = page_ids[file].clone().into();
                 p["arrows"] = Value::Array(arrows);
                 dv.push(p);
             }
@@ -253,6 +364,12 @@ mod tests {
         RgbImage::from_fn(60, 40, |x, y| Rgb([(x * 4) as u8, (y * 6) as u8, 120]))
             .save(p)
             .unwrap();
+    }
+
+    #[test]
+    fn stamp_formats_utc() {
+        assert_eq!(stamp(0), "1970-01-01_0000");
+        assert_eq!(stamp(1_000_000_000), "2001-09-09_0146");
     }
 
     #[tokio::test]
@@ -312,6 +429,13 @@ mod tests {
                 ..Default::default()
             },
         );
+        room.surfaces.insert(
+            "B".into(),
+            Surface {
+                disabled: true,
+                ..Default::default()
+            },
+        );
         store.save("R01_Flur", 0, room).unwrap();
 
         let report = build_report(&store, &cache, &["R01_Flur".into()], &{
@@ -324,7 +448,16 @@ mod tests {
         let w1 = &report["rooms"][0]["surfaces"][0];
         assert_eq!(w1["overviews"][0]["arrows"][0]["target"], "Detail 1");
         assert_eq!(w1["details"][0]["arrows"][0]["no"], "1.1");
+        assert_eq!(
+            w1["overviews"][0]["arrows"][0]["target_id"],
+            w1["details"][0]["id"]
+        );
         assert_eq!(report["rooms"][0]["surfaces"][1]["missing"], true);
+        assert_eq!(
+            report["rooms"][0]["surfaces"].as_array().unwrap().len(),
+            2,
+            "disabled surface B is left out"
+        );
 
         let jobs = Arc::new(Jobs::default());
         let id = jobs.start(store.clone(), cache.clone(), vec!["R01_Flur".into()]);
@@ -341,6 +474,14 @@ mod tests {
                 .unwrap()
                 .starts_with(b"%PDF")
         );
+        // survives a restart: a fresh Jobs finds it on disk and it shows up in the list
+        let again = Jobs::default().find(&store, &id).unwrap();
+        assert_eq!(
+            (again.state, again.filename),
+            ("done", job.filename.clone())
+        );
+        assert_eq!(list(&store)[0].rooms, ["R01_Flur"]);
+        assert!(Jobs::default().find(&store, "../../etc/passwd").is_none());
         assert!(!t.path().join(format!("exports/.work-{id}")).exists());
     }
 }

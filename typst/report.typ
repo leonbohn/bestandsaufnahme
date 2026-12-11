@@ -44,6 +44,18 @@
   })
 }
 
+#show link: set text(fill: rgb("#0b5cad"))
+
+#let page-of(id) = context counter(page).at(label(id)).first()
+
+// "-> Detail 3 (S. 12)", a link to the detail page when there is one
+#let target(a) = if a.target_id != none {
+  link(label(a.target_id))[→ #a.target (S. #page-of(a.target_id))]
+} else if a.target != "" [→ #a.target]
+
+// Texts may contain line breaks (shift+enter in the app)
+#let multi(t) = t.split("\n").join(linebreak())
+
 #let legend(rows) = grid(
   columns: (auto, 1fr), row-gutter: 5pt, column-gutter: 10pt,
   ..rows.map(r => (strong(r.at(0)), r.at(1))).flatten(),
@@ -81,16 +93,16 @@
       #v(2mm)
       #align(center, annotated(o, o.arrows, 180mm, 160mm))
       #v(3mm)
-      #legend(o.arrows.map(a => (a.no, [#a.text#if a.target != "" and a.text != "" [ – ]#if a.target != "" [→ #a.target]])))
+      #legend(o.arrows.map(a => (a.no, [#multi(a.text)#if a.target != "" and a.text != "" [ – ]#target(a)])))
     ]
 
     #for d in s.details [
       #pagebreak()
-      *Detail #d.no* #h(1em) #text(size: 8pt, fill: gray)[#d.file]
+      #block[*Detail #d.no* #h(1em) #text(size: 8pt, fill: gray)[#d.file]]#label(d.id)
       #v(2mm)
       #align(center, annotated(d, d.arrows, 180mm, 160mm))
       #v(3mm)
-      #legend(d.arrows.map(a => (a.no, a.text)))
+      #legend(d.arrows.map(a => (a.no, multi(a.text))))
     ]
   ]
 ]
