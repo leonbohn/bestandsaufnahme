@@ -338,11 +338,12 @@ pub async fn build_report(
                     .map(|(i, a)| json!({ "no": format!("{label}.{}", i + 1), "from": a.from, "to": a.to, "text": a.label }))
                     .collect();
                 p["no"] = label.into();
+                p["note"] = d.note.clone().into();
                 p["id"] = page_ids[file].clone().into();
                 p["arrows"] = Value::Array(arrows);
                 dv.push(p);
             }
-            surfaces.push(json!({ "key": key, "title": surface_title(key), "missing": sf.missing, "overviews": overviews, "details": dv }));
+            surfaces.push(json!({ "key": key, "title": surface_title(key), "missing": sf.missing, "note": sf.note, "overviews": overviews, "details": dv }));
         }
         rooms.push(json!({ "id": id, "name": room.name, "floor": room.floor, "note": room.note, "surfaces": surfaces }));
     }
@@ -426,6 +427,7 @@ mod tests {
             "W2".into(),
             Surface {
                 missing: true,
+                note: "Hier steht\nein Kommentar".into(),
                 ..Default::default()
             },
         );
@@ -453,6 +455,10 @@ mod tests {
             w1["details"][0]["id"]
         );
         assert_eq!(report["rooms"][0]["surfaces"][1]["missing"], true);
+        assert_eq!(
+            report["rooms"][0]["surfaces"][1]["note"],
+            "Hier steht\nein Kommentar"
+        );
         assert_eq!(
             report["rooms"][0]["surfaces"].as_array().unwrap().len(),
             2,

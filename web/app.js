@@ -33,7 +33,7 @@ const ovCur = () => ovs().find((o) => o.file === st.file);
 const isOv = () => !!ovCur();
 const imgs = () => st.images[st.surface] ?? [];
 const curImg = () => imgs().find((i) => i.file === st.file);
-const ensureSurf = () => (st.room.surfaces[st.surface] ??= { overviews: [], details: {}, missing: false, disabled: false });
+const ensureSurf = () => (st.room.surfaces[st.surface] ??= { overviews: [], details: {}, missing: false, disabled: false, note: '' });
 // Numbers continue across a surface's overviews, in overview order.
 const detailNo = (sf, file) => {
   const i = (sf?.overviews ?? []).flatMap((o) => o.arrows).findIndex((a) => a.detail === file);
@@ -160,18 +160,23 @@ function acceptFiles(el, onFiles) {
   });
 }
 
+// One file -> 'ok' | 'exists' | 'fail'
+async function uploadOne(room, rel, file) {
+  const fd = new FormData();
+  fd.append(rel, file, file.name);
+  try {
+    const r = await fetch(`/api/rooms/${enc(room)}/upload`, { method: 'POST', body: fd });
+    return r.ok ? 'ok' : r.status === 409 ? 'exists' : 'fail';
+  } catch { return 'fail'; }
+}
+
 async function runUploads(jobs, status, skipped = 0) {
   const n = { ok: 0, exists: 0, fail: 0 };
   let next = 0;
   const worker = async () => {
     while (next < jobs.length) {
       const j = jobs[next++];
-      const fd = new FormData();
-      fd.append(j.rel, j.f, j.f.name);
-      try {
-        const r = await fetch(`/api/rooms/${enc(j.room)}/upload`, { method: 'POST', body: fd });
-        if (r.ok) n.ok++; else if (r.status === 409) n.exists++; else n.fail++;
-      } catch { n.fail++; }
+      n[await uploadOne(j.room, j.rel, j.f)]++;
       status.textContent = `${n.ok + n.exists + n.fail} / ${jobs.length} …`;
     }
   };
@@ -279,7 +284,7 @@ async function openRoom(id, surface, file) {
   if (!r.ok) { alert('Raum nicht ladbar: ' + (await r.text())); location.hash = ''; return; }
   const d = await r.json();
   st = { id, room: d.room, images: d.images, surface: SURFACES.includes(surface) ? surface : 'W1', file: file || null,
-    sel: null, dirty: false, saving: false, conflict: false };
+    sel: null, open: {}, dirty: false, saving: false, conflict: false };
   if (!curImg()) st.file = ovs()[0]?.file ?? imgs()[0]?.file ?? null;
   $('#app').replaceChildren(
     h('div', { id: 'room' },
@@ -294,7 +299,9 @@ async function openRoom(id, surface, file) {
       h('div', { id: 'tabs' }),
       h('div', { id: 'main' }, h('div', { id: 'thumbs' }),
         h('div', { id: 'stage' }, h('div', { id: 'bar' }), h('div', { id: 'canvas' })),
-        h('div', { id: 'side' }))));
+        h('div', { id: 'side' })),
+      h('div', { id: 'notes' }),
+      h('button', { id: 'fab', class: 'primary', title: 'Kamera', onclick: openCamera }, '📷')));
   acceptFiles($('#stage'), (items) => uploadTo(st.surface, items));
   acceptFiles($('#thumbs'), (items) => uploadTo(st.surface, items));
   renderStage();
@@ -323,7 +330,46 @@ function go(surface, file) {
 }
 
 function renderAll() {
-  renderTabs(); renderThumbs(); renderBar(); renderSide(); renderSvg();
+  renderTabs(); renderThumbs(); renderBar(); renderSide(); renderSvg(); renderNotes();
+}
+
+// Comment boxes at the bottom (room and current surface). The checkbox opens a box; unticking a
+// box that has text asks first and then deletes the text, so "ticked" always means "has a comment".
+function renderNotes() {
+  const box = $('#notes');
+  const file = st.file;
+  box.replaceChildren(...[
+    noteBox('Raumkommentar', 'room', () => st.room.note ?? '', (v) => { st.room.note = v; }),
+    noteBox(`Kommentar zu ${st.surface}`, st.surface, () => surf()?.note ?? '', (v) => { ensureSurf().note = v; }),
+    file && !isOv() ? noteBox(`Kommentar zu ${file}`, `d:${st.surface}/${file}`,
+      () => surf()?.details[file]?.note ?? '',
+      (v) => { (ensureSurf().details[file] ??= { arrows: [], note: '' }).note = v; }) : null,
+  ].filter(Boolean));
+  box.querySelectorAll('textarea').forEach(autosize);
+}
+
+function noteBox(title, key, get, set) {
+  const open = st.open[key] ?? !!get();
+  const cb = h('input', {
+    type: 'checkbox', checked: open,
+    onchange: (e) => {
+      if (e.target.checked) st.open[key] = true;
+      else {
+        if (get() && !confirm(`„${title}“ löschen? Der Text geht verloren.`)) { e.target.checked = true; return; }
+        if (get()) { set(''); touch(); }
+        st.open[key] = false;
+      }
+      renderNotes();
+      if (st.open[key]) [...document.querySelectorAll('#notes .note')].find((n) => n.dataset.note === key)?.querySelector('textarea')?.focus();
+    },
+  });
+  return h('div', { class: 'note', 'data-note': key },
+    h('label', {}, cb, ` ${title}`, h('span', { class: 'muted' }, ' (landet im PDF)')),
+    open ? h('textarea', {
+      rows: 2, placeholder: 'Enter = neue Zeile, Esc = fertig',
+      oninput: (e) => { set(e.target.value); autosize(e.target); touch(); },
+      onkeydown: (e) => { if (e.key === 'Escape') e.target.blur(); },
+    }, get()) : null);
 }
 
 function renderTabs() {
@@ -372,7 +418,8 @@ function renderBar() {
     onchange: (e) => uploadTo(st.surface, [...e.target.files].map((f) => ({ f, path: f.name }))),
   });
   const name = { D: 'Decke', B: 'Boden' }[st.surface] ?? 'Wand';
-  bar.append(pick, h('button', { onclick: () => pick.click() }, 'Fotos hinzufügen'),
+  bar.append(pick, h('button', { class: 'primary', onclick: openCamera }, '📷 Kamera'),
+    h('button', { onclick: () => pick.click() }, 'Fotos hinzufügen'),
     h('label', { class: 'missing-toggle', title: 'Es gibt hier keine Trennwand (offene Raumzone)' },
       h('input', { type: 'checkbox', checked: !!surf()?.missing, onchange: (e) => { ensureSurf().missing = e.target.checked; touch(); renderAll(); } }),
       ` ${name} fehlt`),
@@ -470,11 +517,11 @@ function renderSide() {
       h('div', { class: 'row' },
         h('span', { class: 'no' }, numberOf(i)),
         h('textarea', {
-          rows: 1, placeholder: (isOv() ? 'Text (falls ohne Detail)' : 'Beschreibung') + ' · Umschalt+Enter = neue Zeile',
+          rows: 1, placeholder: (isOv() ? 'Text (falls ohne Detail)' : 'Beschreibung') + (coarse ? '' : ' · Umschalt+Enter = neue Zeile'),
           oninput: (e) => { a.label = e.target.value; autosize(e.target); touch(); },
           onfocus: () => select(a.id),
           onkeydown: (e) => {
-            if (e.key === 'Escape' || (e.key === 'Enter' && !e.shiftKey)) { e.preventDefault(); e.target.blur(); }
+            if (e.key === 'Escape' || (e.key === 'Enter' && !e.shiftKey && !coarse)) { e.preventDefault(); e.target.blur(); }
           },
         }, a.label ?? ''),
         h('button', { title: 'nach oben', disabled: i === 0, onclick: move(-1) }, '↑'),
@@ -488,6 +535,7 @@ function renderSide() {
   side.querySelectorAll('textarea').forEach(autosize); // needs the elements in the DOM
 }
 
+const coarse = matchMedia('(pointer: coarse)').matches; // touch device: no Shift+Enter
 const autosize = (el) => { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'; };
 
 function select(id) {
@@ -589,8 +637,81 @@ function onUp() {
     }
     touch();
     renderAll();
-    document.querySelector('#side .arrow.sel textarea')?.focus();
+    if (!coarse) document.querySelector('#side .arrow.sel textarea')?.focus(); // no keyboard popping up while drawing on a phone
   } else if (d.moved) touch();
+}
+
+/* ---------- camera ---------- */
+const pad = (n, w = 2) => String(n).padStart(w, '0');
+const camName = (ext) => {
+  const d = new Date();
+  return `CAM_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}_${pad(d.getMilliseconds(), 3)}.${ext}`;
+};
+const frameOf = (video) => new Promise((ok) => {
+  const c = document.createElement('canvas');
+  c.width = video.videoWidth; c.height = video.videoHeight;
+  c.getContext('2d').drawImage(video, 0, 0);
+  c.toBlob(ok, 'image/jpeg', 0.92);
+});
+
+// Live camera: take as many photos as needed, each is uploaded right away to the chosen surface.
+async function openCamera() {
+  const room = st.id;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 4096 }, height: { ideal: 3072 } }, audio: false,
+    });
+  } catch (e) {
+    alert('Kamera nicht verfügbar (' + (e.message || e.name) + ').\nDie Seite braucht HTTPS und die Erlaubnis für die Kamera. „Fotos hinzufügen“ öffnet stattdessen die Kamera-App oder Galerie.');
+    return;
+  }
+  const track = stream.getVideoTracks()[0];
+  const ic = window.ImageCapture ? new ImageCapture(track) : null; // full sensor resolution where supported
+  let target = st.surface, taken = 0, busy = 0, fail = 0, dup = 0;
+  const info = h('div', { class: 'cam-info' }, 'Bereit');
+  const video = h('video', { autoplay: true, playsinline: true, muted: true });
+  video.srcObject = stream;
+  const chips = SURFACES.map((s) => h('button', {
+    class: 'chip' + (s === target ? ' on' : ''),
+    onclick: () => { target = s; chips.forEach((c) => c.classList.toggle('on', c.textContent === s)); },
+  }, s));
+  const show = () => { info.textContent = `${target}: ${taken} hochgeladen` + (busy ? `, ${busy} laufen` : '') + (fail ? `, ${fail} FEHLER` : '') + (dup ? `, ${dup} doppelt` : ''); };
+  let shooting = false;
+  const shutter = h('button', {
+    class: 'shutter', title: 'Foto aufnehmen',
+    onclick: async () => {
+      if (shooting) return;
+      shooting = true;
+      shutter.classList.add('flash');
+      let blob = null;
+      try { blob = ic ? await ic.takePhoto() : null; } catch { blob = null; }
+      blob ??= await frameOf(video);
+      shooting = false;
+      shutter.classList.remove('flash');
+      const surface = target;
+      busy++; show();
+      const name = camName(blob.type === 'image/png' ? 'png' : 'jpg'); // takePhoto() gives whatever the camera encodes
+      const r = await uploadOne(room, `${surface}/${name}`, new File([blob], name, { type: blob.type || 'image/jpeg' }));
+      busy--;
+      if (r === 'ok') taken++; else if (r === 'exists') dup++; else fail++;
+      show();
+    },
+  });
+  const overlay = h('div', { id: 'camera' },
+    h('div', { class: 'cam-top' }, chips),
+    video,
+    h('div', { class: 'cam-bottom' }, info, shutter, h('button', { class: 'done', onclick: close }, 'Fertig')));
+  async function close() {
+    if (busy && !confirm('Es laufen noch Uploads. Trotzdem schließen?')) return;
+    stream.getTracks().forEach((t) => t.stop());
+    overlay.remove();
+    if (!st || st.id !== room) return;
+    const r = await fetch('/api/rooms/' + enc(room));
+    if (r.ok) st.images = (await r.json()).images;
+    go(target);
+  }
+  document.body.append(overlay);
 }
 
 /* ---------- keyboard ---------- */

@@ -56,6 +56,9 @@
 // Texts may contain line breaks (shift+enter in the app)
 #let multi(t) = t.split("\n").join(linebreak())
 
+// Free-text comment of a room or surface
+#let note-box(t) = block(width: 100%, fill: luma(242), inset: 8pt, radius: 3pt, multi(t))
+
 #let legend(rows) = grid(
   columns: (auto, 1fr), row-gutter: 5pt, column-gutter: 10pt,
   ..rows.map(r => (strong(r.at(0)), r.at(1))).flatten(),
@@ -76,11 +79,12 @@
 #for room in data.rooms [
   #pagebreak(weak: true)
   #heading(level: 1)[#room.id #sym.dash.en #room.name#if room.floor != "" [ (#room.floor)]]
-  #if room.note != "" [#room.note]
+  #if room.note != "" [#note-box(room.note)]
 
   #for s in room.surfaces [
     #pagebreak(weak: true)
     #heading(level: 2)[#s.title]
+    #if s.note != "" [#note-box(s.note) #v(2mm)]
     #if s.missing [
       Keine Wand vorhanden (offene Raumzone).
     ] else if s.overviews.len() == 0 and s.details.len() == 0 [
@@ -103,6 +107,7 @@
       #align(center, annotated(d, d.arrows, 180mm, 160mm))
       #v(3mm)
       #legend(d.arrows.map(a => (a.no, multi(a.text))))
+      #if d.note != "" [#v(3mm) #note-box(d.note)]
     ]
   ]
 ]

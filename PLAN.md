@@ -182,6 +182,7 @@ Es ist kein HEIC dabei. Entweder mit Digitalkamera oder mit Pixel 9 Pro aufgenom
   - „Als Übersicht setzen“ per Kontextaktion am Thumbnail.
   - Tastatur: `←`/`→` nächstes/vorheriges Bild, `1`–`6` Fläche wechseln, `Esc` Auswahl aufheben.
   - Optional später: Zoom/Pan für präzises Setzen.
+- **Mobil:** Responsives Layout (Foto oben, Steuerung darunter). Der Kamera-Knopf öffnet eine Live-Kamera (`getUserMedia` + `ImageCapture`), jede Aufnahme wird sofort in die gewählte Fläche hochgeladen, mehrere Fotos hintereinander möglich. Braucht HTTPS.
 - **Speichern:** Autosave mit Debounce (~1 s) plus Statusanzeige („gespeichert“ / „speichert…“ / „Konflikt“). Bei `409` Hinweis anzeigen und neu laden, nichts überschreiben.
 - **Upload:** `<input type="file" webkitdirectory>` bzw. Drag & Drop eines Ordners. So kann der Architekt einen kompletten Raumordner mit Unterordnern `W1` … `B` hochladen, die relativen Pfade bleiben erhalten.
 

@@ -32,6 +32,9 @@ pub struct Surface {
     /// Not part of the documentation at all (e.g. irrelevant floor): not validated, not exported.
     #[serde(default)]
     pub disabled: bool,
+    /// Free text for the PDF, shown under the surface heading.
+    #[serde(default)]
+    pub note: String,
     /// Schema 1 had a single overview; read only, folded into `overviews` by `Room::normalize`.
     #[serde(default, skip_serializing)]
     pub(crate) overview: Option<Overview>,
