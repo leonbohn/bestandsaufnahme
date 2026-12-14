@@ -439,6 +439,7 @@ mod tests {
         let sf = r.surfaces.entry("W1".into()).or_default();
         let arrow = DetailArrow {
             stale: false,
+            area: false,
             id: "x".into(),
             from: [0., 0.],
             to: [1., 1.],

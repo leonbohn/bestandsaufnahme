@@ -325,7 +325,7 @@ pub async fn build_report(
                         .and_then(|d| sf.detail_number(d))
                         .map_or(String::new(), |d| format!("Detail {d}"));
                     let target_id = detail.and_then(|d| page_ids.get(d));
-                    arrows.push(json!({ "no": no.to_string(), "from": a.from, "to": a.to, "text": a.label, "target": target, "target_id": target_id, "stale": a.stale }));
+                    arrows.push(json!({ "no": no.to_string(), "from": a.from, "to": a.to, "text": a.label, "target": target, "target_id": target_id, "stale": a.stale, "area": a.area }));
                 }
                 p["arrows"] = Value::Array(arrows);
                 overviews.push(p);
@@ -335,7 +335,7 @@ pub async fn build_report(
                 let label = dno.map_or("?".to_string(), |x| x.to_string());
                 let mut p = photo(cache, work, &mut n, id, key, file).await?;
                 let arrows: Vec<_> = d.arrows.iter().enumerate()
-                    .map(|(i, a)| json!({ "no": format!("{label}.{}", i + 1), "from": a.from, "to": a.to, "text": a.label, "stale": a.stale }))
+                    .map(|(i, a)| json!({ "no": format!("{label}.{}", i + 1), "from": a.from, "to": a.to, "text": a.label, "stale": a.stale, "area": a.area }))
                     .collect();
                 p["no"] = label.into();
                 p["note"] = d.note.clone().into();
@@ -394,6 +394,7 @@ mod tests {
         let mut room = store.load("R01_Flur").unwrap();
         let oa = OverviewArrow {
             stale: false,
+            area: false,
             id: "a".into(),
             from: [0.2, 0.3],
             to: [0.5, 0.6],
@@ -402,6 +403,7 @@ mod tests {
         };
         let da = DetailArrow {
             stale: false,
+            area: false,
             id: "b".into(),
             from: [0.4, 0.4],
             to: [0.7, 0.2],
@@ -445,6 +447,7 @@ mod tests {
         jpg(&room_dir.join("W3").join("p.jpg"));
         let beam = DetailArrow {
             stale: true,
+            area: false,
             id: "z".into(),
             from: [0.3, 0.3],
             to: [0.6, 0.6],

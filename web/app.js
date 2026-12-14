@@ -26,6 +26,7 @@ let st = null; // open room, null on the list page
 let svg = null;
 let dim = { w: 1, h: 1 };
 let drag = null;
+let tool = 'arrow'; // 'arrow' = single crack, 'area' = cracked region (rectangle)
 
 const surf = () => st.room.surfaces[st.surface];
 // Keep in sync with `default_missing_text` in src/domain.rs.
@@ -571,6 +572,9 @@ function renderBar() {
     requestAnimationFrame(() => autosize(ta));
   }
   if (!st.file) return;
+  bar.append(h('span', { class: 'tools', title: 'Werkzeug zum Zeichnen im Bild' },
+    h('button', { class: tool === 'arrow' ? 'primary' : '', onclick: () => { tool = 'arrow'; renderBar(); } }, '↗ Riss (Pfeil)'),
+    h('button', { class: tool === 'area' ? 'primary' : '', onclick: () => { tool = 'area'; renderBar(); } }, '▭ Rissbereich')));
   bar.append(h('b', {}, st.file));
   bar.append(h('label', { class: 'poor-toggle', title: 'Foto ist zu schlecht: erscheint in den offenen Punkten, bis es ersetzt ist' },
     h('input', { type: 'checkbox', checked: isPoor(st.file), onchange: (e) => setPoor(st.file, e.target.checked) }), ' minderwertig'));
@@ -844,19 +848,25 @@ function renderSvg() {
   arrows().forEach((a, i) => {
     if (a.stale && a.id !== drag?.id) return; // position belongs to the old photo
     const sel = a.id === st.sel;
-    const col = sel ? '#06f' : '#e00';
+    const col = sel ? '#06f' : a.area ? '#f80' : '#e00';
     const [x1, y1] = px(a.from), [x2, y2] = px(a.to);
     const ang = Math.atan2(y2 - y1, x2 - x1), L = 7 * u, W = 3 * u;
     const bx = x2 - L * Math.cos(ang), by = y2 - L * Math.sin(ang);
     const head = `${x2},${y2} ${bx - W * Math.sin(ang)},${by + W * Math.cos(ang)} ${bx + W * Math.sin(ang)},${by - W * Math.cos(ang)}`;
     const g = sv('g', { 'data-id': a.id });
-    g.append(
+    if (a.area) {
+      const r = { x: Math.min(x1, x2), y: Math.min(y1, y2), width: Math.abs(x2 - x1), height: Math.abs(y2 - y1), fill: col, 'fill-opacity': 0.12 };
+      g.append(
+        sv('rect', { ...r, fill: 'none', stroke: '#fff', 'stroke-width': 3.6 * u }),
+        sv('rect', { ...r, stroke: col, 'stroke-width': 1.6 * u, 'stroke-dasharray': `${5 * u} ${3 * u}` }),
+      );
+    } else g.append(
       sv('line', { x1, y1, x2: bx, y2: by, stroke: '#fff', 'stroke-width': 3.6 * u, 'stroke-linecap': 'round' }),
       sv('polygon', { points: head, fill: '#fff', stroke: '#fff', 'stroke-width': 1.6 * u, 'stroke-linejoin': 'round' }),
       sv('line', { x1, y1, x2: bx, y2: by, stroke: col, 'stroke-width': 1.6 * u }),
       sv('polygon', { points: head, fill: col }),
     );
-    const tip = sv('circle', { cx: x2, cy: y2, r: 4 * u, fill: 'transparent', 'data-end': 'to' });
+    const tip = sv('circle', { cx: x2, cy: y2, r: (a.area ? 3.5 : 4) * u, fill: a.area ? col : 'transparent', 'data-end': 'to' });
     const badge = sv('g', { 'data-end': 'from' });
     badge.append(sv('circle', { cx: x1, cy: y1, r: 5 * u, fill: '#fff', stroke: col, 'stroke-width': 1.2 * u, 'data-end': 'from' }));
     const t = sv('text', { x: x1, y: y1, 'text-anchor': 'middle', 'dominant-baseline': 'central', 'font-size': 5 * u, 'font-weight': 700, fill: '#000', 'data-end': 'from' });
@@ -886,6 +896,7 @@ function onDown(e) {
       return;
     }
     const a = isOv() ? { id: rid(), from: p, to: p, detail: null, label: '' } : { id: rid(), from: p, to: p, label: '' };
+    if (tool === 'area') a.area = true;
     arrowsW().push(a);
     st.sel = a.id;
     drag = { id: a.id, end: 'to', created: true, moved: false };

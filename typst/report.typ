@@ -35,10 +35,17 @@
       let (ux, uy) = (dx / len, dy / len)
       let (head, half, r) = (9pt, 3.5pt, 7pt)
       let (bx, by) = (x2 - ux * head, y2 - uy * head)
-      place(top + left, line(start: (x1, y1), end: (bx, by), stroke: (paint: red, thickness: 1.5pt)))
-      place(top + left, polygon(fill: red, (x2, y2), (bx - uy * half, by + ux * half), (bx + uy * half, by - ux * half)))
+      let col = if a.area { rgb("#e07000") } else { red }
+      if a.area {
+        // cracked region: rectangle between the two corners
+        place(top + left, dx: calc.min(x1, x2), dy: calc.min(y1, y2),
+          rect(width: calc.abs(x2 - x1), height: calc.abs(y2 - y1), stroke: (paint: col, thickness: 1.5pt, dash: "dashed")))
+      } else {
+        place(top + left, line(start: (x1, y1), end: (bx, by), stroke: (paint: red, thickness: 1.5pt)))
+        place(top + left, polygon(fill: red, (x2, y2), (bx - uy * half, by + ux * half), (bx + uy * half, by - ux * half)))
+      }
       place(top + left, dx: x1 - r, dy: y1 - r, circle(
-        radius: r, fill: white, stroke: (paint: red, thickness: 1pt), inset: 0pt,
+        radius: r, fill: white, stroke: (paint: col, thickness: 1pt), inset: 0pt,
         align(center + horizon, text(size: 8pt, weight: "bold", fill: black, a.no)),
       ))
     }
@@ -83,7 +90,6 @@
   #if room.note != "" [#note-box(room.note)]
 
   #for s in room.surfaces [
-    #pagebreak(weak: true)
     #heading(level: 2)[#s.title]
     #if s.note != "" [#note-box(s.note) #v(2mm)]
     #if s.missing [
@@ -93,22 +99,31 @@
     ]
 
     #for (i, o) in s.overviews.enumerate() [
-      #if i > 0 [#pagebreak()]
-      *Übersicht#if s.overviews.len() > 1 [ #(i + 1)]* #h(1em) #text(size: 8pt, fill: gray)[#o.file]
-      #v(2mm)
-      #align(center, annotated(o, o.arrows, 180mm, 160mm))
-      #v(3mm)
-      #legend(o.arrows.map(a => (a.no, [#multi(a.text)#if a.stale [ #text(fill: red)[(Position noch offen)]]#if a.target != "" and a.text != "" [ – ]#target(a)])))
+      #block(breakable: false)[
+        *Übersicht#if s.overviews.len() > 1 [ #(i + 1)]* #h(1em) #text(size: 8pt, fill: gray)[#o.file]
+        #v(1mm)
+        #align(center, annotated(o, o.arrows, 180mm, 120mm))
+        #v(2mm)
+        #legend(o.arrows.map(a => (a.no, [#multi(a.text)#if a.stale [ #text(fill: red)[(Position noch offen)]]#if a.target != "" and a.text != "" [ – ]#target(a)])))
+      ]
+      #v(4mm)
     ]
 
+    // detail photo left, description of its arrows right; several details share a page
     #for d in s.details [
-      #pagebreak()
-      #block[*Detail #d.no* #h(1em) #text(size: 8pt, fill: gray)[#d.file]]#label(d.id)
-      #v(2mm)
-      #align(center, annotated(d, d.arrows, 180mm, 160mm))
-      #v(3mm)
-      #legend(d.arrows.map(a => (a.no, [#multi(a.text)#if a.stale [ #text(fill: red)[(Position noch offen)]]])))
-      #if d.note != "" [#v(3mm) #note-box(d.note)]
+      #block(breakable: false)[
+        #grid(
+          columns: (105mm, 1fr), column-gutter: 6mm,
+          annotated(d, d.arrows, 105mm, 110mm),
+          [
+            *Detail #d.no* #h(1em) #text(size: 8pt, fill: gray)[#d.file]#label(d.id)
+            #v(1mm)
+            #legend(d.arrows.map(a => (a.no, [#multi(a.text)#if a.stale [ #text(fill: red)[(Position noch offen)]]])))
+            #if d.note != "" [#v(2mm) #note-box(d.note)]
+          ],
+        )
+      ]
+      #v(4mm)
     ]
   ]
 ]

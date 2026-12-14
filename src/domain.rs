@@ -103,6 +103,9 @@ pub struct OverviewArrow {
     /// The photo was replaced: the position belongs to the old picture and has to be set again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    /// A cracked region instead of one crack: `from`/`to` are opposite corners of a rectangle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub area: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -123,6 +126,9 @@ pub struct DetailArrow {
     /// See `OverviewArrow::stale`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    /// A cracked region instead of one crack: `from`/`to` are opposite corners of a rectangle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub area: bool,
 }
 
 impl Room {
@@ -423,6 +429,7 @@ mod tests {
     fn oa(id: &str, detail: Option<&str>) -> OverviewArrow {
         OverviewArrow {
             stale: false,
+            area: false,
             id: id.into(),
             from: [0., 0.],
             to: [1., 1.],
@@ -433,6 +440,7 @@ mod tests {
     fn da(id: &str, label: &str) -> DetailArrow {
         DetailArrow {
             stale: false,
+            area: false,
             id: id.into(),
             from: [0., 0.],
             to: [1., 1.],
