@@ -205,6 +205,44 @@ async fn put_config(
     blocking(move || s.store.set_config(c).map(Json)).await
 }
 
+async fn get_intro(State(s): State<App>) -> Result<Json<store::Intro>, Error> {
+    blocking(move || s.store.intro().map(Json)).await
+}
+
+#[derive(serde::Deserialize)]
+struct IntroText {
+    text: String,
+}
+
+async fn put_intro(
+    State(s): State<App>,
+    Json(t): Json<IntroText>,
+) -> Result<Json<store::Intro>, Error> {
+    blocking(move || s.store.set_intro_text(t.text).map(Json)).await
+}
+
+async fn put_intro_pdf(
+    State(s): State<App>,
+    body: axum::body::Bytes,
+) -> Result<Json<store::Intro>, Error> {
+    let pages = export::pdf_pages(&s.store, &body).await.map_err(|e| {
+        tracing::warn!("intro pdf rejected: {e}");
+        Error::BadName
+    })?;
+    blocking(move || s.store.set_intro_pdf(&body, pages).map(Json)).await
+}
+
+async fn delete_intro_pdf(State(s): State<App>) -> Result<Json<store::Intro>, Error> {
+    blocking(move || s.store.clear_intro_pdf().map(Json)).await
+}
+
+async fn get_intro_pdf(State(s): State<App>) -> Result<Response, Error> {
+    let bytes = tokio::fs::read(s.store.dir().join("intro.pdf"))
+        .await
+        .map_err(|_| Error::NotFound)?;
+    Ok(([(CONTENT_TYPE, "application/pdf"), (CACHE_CONTROL, "no-store")], bytes).into_response())
+}
+
 fn if_match(h: &HeaderMap) -> Result<u64, Error> {
     h.get("if-match")
         .and_then(|v| v.to_str().ok())
@@ -474,6 +512,14 @@ fn router(s: App) -> Router {
         )
         .route("/api/validate", get(issues))
         .route("/api/config", get(get_config).put(put_config))
+        .route("/api/intro", get(get_intro).put(put_intro))
+        .route(
+            "/api/intro/pdf",
+            get(get_intro_pdf)
+                .put(put_intro_pdf)
+                .delete(delete_intro_pdf)
+                .layer(DefaultBodyLimit::max(100 << 20)),
+        )
         .route("/api/labels", get(labels))
         .route("/api/export", post(start_export).get(export_list))
         .route("/api/export/{job}", get(export_status))

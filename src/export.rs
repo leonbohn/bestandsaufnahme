@@ -231,6 +231,12 @@ async fn compile(store: &Store, cache: &Cache, ids: &[String], work: &Path) -> R
     let report = build_report(store, cache, ids, work)
         .await
         .map_err(|e| e.to_string())?;
+    let mut report = report;
+    let intro = store.intro().map_err(|e| e.to_string())?;
+    if intro.pages > 0 {
+        fs::copy(store.dir().join("intro.pdf"), work.join("intro.pdf")).map_err(|e| e.to_string())?;
+    }
+    report["intro"] = json!({ "text": intro.text, "pages": intro.pages });
     fs::write(
         work.join("report.json"),
         serde_json::to_vec(&report).unwrap(),
@@ -248,6 +254,37 @@ async fn compile(store: &Store, cache: &Cache, ids: &[String], work: &Path) -> R
     } else {
         Err(String::from_utf8_lossy(&out.stderr).into_owned())
     }
+}
+
+/// Page count of an uploaded PDF. Typst has no page-count call, but its error for a page
+/// out of range names the count; a file that is no PDF fails differently.
+pub async fn pdf_pages(store: &Store, pdf: &[u8]) -> Result<u32, String> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = store.dir().join("exports").join(format!(".probe-{nanos}"));
+    tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+    let res = async {
+        tokio::fs::write(dir.join("p.pdf"), pdf).await.map_err(|e| e.to_string())?;
+        tokio::fs::write(dir.join("p.typ"), "#image(\"p.pdf\", page: 1000000)")
+            .await
+            .map_err(|e| e.to_string())?;
+        let out = tokio::process::Command::new("typst")
+            .args(["compile", "p.typ", "p-out.pdf"])
+            .current_dir(&dir)
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        err.split("only has ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| "keine lesbare PDF-Datei".to_string())
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    res
 }
 
 fn surface_title(key: &str) -> String {
@@ -508,6 +545,24 @@ mod tests {
             3,
             "disabled surface B is left out"
         );
+
+        // intro: text page plus a two-page uploaded PDF
+        let ip = t.path().join("i");
+        fs::create_dir_all(&ip).unwrap();
+        fs::write(ip.join("i.typ"), "A #pagebreak() B").unwrap();
+        assert!(
+            std::process::Command::new("typst")
+                .args(["compile", "i.typ", "i.pdf"])
+                .current_dir(&ip)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let pdf = fs::read(ip.join("i.pdf")).unwrap();
+        assert_eq!(pdf_pages(&store, &pdf).await.unwrap(), 2);
+        assert!(pdf_pages(&store, b"no pdf").await.is_err());
+        store.set_intro_pdf(&pdf, 2).unwrap();
+        store.set_intro_text("Hallo\nWelt".into()).unwrap();
 
         let jobs = Arc::new(Jobs::default());
         let id = jobs.start(store.clone(), cache.clone(), vec!["R01_Flur".into()]);

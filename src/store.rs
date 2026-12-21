@@ -36,6 +36,25 @@ impl Default for Config {
     }
 }
 
+/// Text and optional uploaded PDF that open the report (`intro.json`, `intro.pdf`).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Intro {
+    #[serde(default)]
+    pub text: String,
+    /// Page count of `intro.pdf`, 0 = none.
+    #[serde(default)]
+    pub pages: u32,
+}
+
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), Error> {
+    let tmp = path.with_extension("tmp");
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 pub struct Store {
     dir: PathBuf,
     // shortcut: one global write lock instead of per room, fine for a single user; split if it ever contends.
@@ -72,6 +91,41 @@ impl Store {
         f.sync_all()?;
         fs::rename(&tmp, &path)?;
         Ok(c)
+    }
+
+    pub fn intro(&self) -> Result<Intro, Error> {
+        match fs::read(self.dir.join("intro.json")) {
+            Ok(b) => Ok(serde_json::from_slice(&b)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Intro::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn put_intro(&self, i: &Intro) -> Result<Intro, Error> {
+        fs::create_dir_all(&self.dir)?;
+        write_atomic(&self.dir.join("intro.json"), &serde_json::to_vec_pretty(i)?)?;
+        Ok(i.clone())
+    }
+
+    pub fn set_intro_text(&self, text: String) -> Result<Intro, Error> {
+        let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        let pages = self.intro()?.pages;
+        self.put_intro(&Intro { text, pages })
+    }
+
+    pub fn set_intro_pdf(&self, pdf: &[u8], pages: u32) -> Result<Intro, Error> {
+        let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        fs::create_dir_all(&self.dir)?;
+        write_atomic(&self.dir.join("intro.pdf"), pdf)?;
+        let text = self.intro()?.text;
+        self.put_intro(&Intro { text, pages })
+    }
+
+    pub fn clear_intro_pdf(&self) -> Result<Intro, Error> {
+        let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = fs::remove_file(self.dir.join("intro.pdf"));
+        let text = self.intro()?.text;
+        self.put_intro(&Intro { text, pages: 0 })
     }
 
     pub fn dir(&self) -> &std::path::Path {

@@ -225,6 +225,7 @@ async function showList(msg = '') {
       h('button', { onclick: () => exportPdf([], status) }, 'Alle Räume als PDF'),
       ' ', h('span', { class: 'muted' }, 'Danach fügst du die Fotos pro Fläche per Drag & Drop hinzu.')),
     axesConfig(config),
+    h('p', {}, h('b', {}, 'Einleitung im PDF: '), h('a', { href: '#/intro' }, 'Text und PDF bearbeiten'), ' ', h('span', { class: 'muted' }, 'steht hinter der Titelseite')),
     status,
     todoSection(rooms, issues),
     h('h2', {}, 'Räume'),
@@ -249,6 +250,51 @@ async function showList(msg = '') {
         h('td', {}, `${(x.size / 1048576).toFixed(1)} MB`),
         h('td', {}, h('a', { href: `/api/export/${x.id}/file` }, 'Herunterladen'))))) : h('p', { class: 'muted' }, 'Noch keine Exporte.'));
   app.replaceChildren(page);
+}
+
+// Text and/or uploaded PDF that open the report; text left, preview right.
+async function showIntro() {
+  st = null;
+  const app = $('#app');
+  const intro = await fetch('/api/intro').then((r) => r.json());
+  const msg = h('span', { class: 'muted' });
+  const paper = h('div', { class: 'paper' });
+  const pdfBox = h('div');
+  const drawPdf = () => pdfBox.replaceChildren(intro.pages
+    ? h('div', {}, h('p', {}, `Hochgeladenes PDF: ${intro.pages} ${intro.pages === 1 ? 'Seite' : 'Seiten'} (nach dem Text) `,
+      h('button', { class: 'danger', onclick: async () => { intro.pages = (await (await fetch('/api/intro/pdf', { method: 'DELETE' })).json()).pages; drawPdf(); } }, 'PDF entfernen')),
+      h('iframe', { class: 'pdf-prev', src: '/api/intro/pdf?' + Date.now() }))
+    : h('p', { class: 'muted' }, 'Kein PDF hochgeladen.'));
+  const ta = h('textarea', {
+    rows: 24, placeholder: 'Text für die Einleitungsseite (Zeilenumbrüche bleiben erhalten). Leer = keine Textseite.',
+    oninput: () => {
+      paper.textContent = ta.value;
+      msg.textContent = 'ungespeichert';
+      clearTimeout(ta.t);
+      ta.t = setTimeout(async () => {
+        const r = await fetch('/api/intro', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: ta.value }) });
+        msg.textContent = r.ok ? 'gespeichert' : 'Fehler beim Speichern';
+      }, 800);
+    },
+  }, intro.text);
+  paper.textContent = intro.text;
+  const pick = h('input', { type: 'file', accept: 'application/pdf', onchange: async () => {
+    const f = pick.files[0];
+    if (!f) return;
+    msg.textContent = 'lädt hoch…';
+    const r = await fetch('/api/intro/pdf', { method: 'PUT', body: f });
+    pick.value = '';
+    if (!r.ok) { msg.textContent = 'Keine lesbare PDF-Datei'; return; }
+    intro.pages = (await r.json()).pages;
+    msg.textContent = 'gespeichert';
+    drawPdf();
+  } });
+  drawPdf();
+  app.replaceChildren(h('div', { class: 'page' },
+    h('p', {}, h('a', { href: '#' }, '← Übersicht')),
+    h('h1', {}, 'Einleitung im PDF'),
+    h('p', { class: 'muted' }, 'Kommt direkt hinter die Titelseite: erst eine Seite mit dem Text, dann die Seiten des hochgeladenen PDFs.'),
+    h('div', { class: 'intro-grid' }, h('div', {}, ta, h('p', {}, 'PDF hochladen: ', pick, ' ', msg)), h('div', {}, paper, pdfBox))));
 }
 
 // Building-wide: how many axes the plan has. Numbers always start at 1, letters at A.
@@ -531,6 +577,11 @@ function renderThumbs() {
 function renderHint() {
   const hint = $('#hint');
   hint.replaceChildren();
+  if (st.file && !isOv() && !surf()?.no_overview && !detailNo(surf(), st.file)) {
+    hint.append(h('div', { class: 'replace-hint' },
+      h('b', {}, '⚠ Keine Übersicht für dieses Foto – Nummern erscheinen als „?“.'),
+      ' Entweder ein Übersichtsbild setzen und den Pfeil diesem Foto zuordnen, oder „Übersicht nicht nötig“ ankreuzen.'));
+  }
   const list = arrows();
   const stale = list.filter((a) => a.stale);
   if (!stale.length) return;
@@ -895,6 +946,12 @@ function onDown(e) {
       svg.setPointerCapture(e.pointerId);
       return;
     }
+    if (!isOv() && !surf()?.no_overview && !detailNo(surf(), st.file)) {
+      if (!confirm('Dieses Foto gehört zu keinem Übersichtspfeil.\n\nOhne Übersichtsbild nur mit Detailfotos arbeiten? (OK setzt „Übersicht nicht nötig“ für diese Fläche; Abbrechen zeichnet nichts.)')) return;
+      ensureSurf().no_overview = true;
+      touch();
+      renderBar();
+    }
     const a = isOv() ? { id: rid(), from: p, to: p, detail: null, label: '' } : { id: rid(), from: p, to: p, label: '' };
     if (tool === 'area') a.area = true;
     arrowsW().push(a);
@@ -1033,6 +1090,7 @@ function markDeselect() { select(null); }
 /* ---------- routing ---------- */
 async function route() {
   if (st?.dirty) await save();
+  if (location.hash === '#/intro') return showIntro();
   const m = location.hash.match(/^#\/r\/([^/]+)(?:\/([^/]+)(?:\/(.+))?)?$/);
   if (m) openRoom(decodeURIComponent(m[1]), m[2], m[3] && decodeURIComponent(m[3]));
   else showList();

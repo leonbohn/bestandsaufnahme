@@ -82,6 +82,14 @@
     #text(11pt, fill: gray)[#datetime.today().display("[day].[month].[year]")]
   ]
 ]
+// Intro: free text page, then the uploaded PDF (one full page per PDF page)
+#let intro = data.at("intro", default: (text: "", pages: 0))
+#if intro.text.trim() != "" [
+  #page(footer: none)[#multi(intro.text)]
+]
+#for i in range(1, intro.pages + 1) [
+  #page(margin: 0pt, footer: none, image("intro.pdf", page: i, width: 100%, height: 100%, fit: "contain"))
+]
 #outline(depth: 2, title: [Inhalt])
 
 #for room in data.rooms [
