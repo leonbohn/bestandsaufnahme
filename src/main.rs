@@ -338,6 +338,20 @@ async fn delete_room(State(s): State<App>, Path(id): Path<String>) -> Result<Sta
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(serde::Deserialize)]
+struct Rename {
+    id: String,
+}
+
+async fn rename_room(
+    State(s): State<App>,
+    Path(id): Path<String>,
+    Json(r): Json<Rename>,
+) -> Result<StatusCode, Error> {
+    blocking(move || s.store.rename_room(&id, &r.id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn issues(State(s): State<App>) -> Result<Json<BTreeMap<String, Vec<Issue>>>, Error> {
     blocking(move || {
         let mut out = BTreeMap::new();
@@ -502,6 +516,7 @@ fn router(s: App) -> Router {
             get(room).put(put_room).delete(delete_room),
         )
         .route("/api/rooms/{room}/move", post(move_photo))
+        .route("/api/rooms/{room}/rename", post(rename_room))
         .route(
             "/api/rooms/{room}/photos/{surface}/{file}",
             axum::routing::delete(delete_photo),

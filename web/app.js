@@ -238,7 +238,7 @@ async function showList(msg = '') {
           h('td', {}, `${r.surfaces_done} / ${6 - r.surfaces_missing - r.surfaces_disabled}`,
             r.surfaces_missing || r.surfaces_disabled ? h('span', { class: 'muted' }, ` (${[r.surfaces_missing && r.surfaces_missing + ' fehlend', r.surfaces_disabled && r.surfaces_disabled + ' aus'].filter(Boolean).join(', ')})`) : null),
           h('td', {}, iss.length ? h('span', { class: 'bad' }, `${iss.length} offen`) : h('span', { class: 'ok' }, '✓ fertig')),
-          h('td', {}, h('button', { onclick: () => exportPdf([r.id], status) }, 'PDF'), ' ', h('button', { class: 'danger', onclick: () => deleteRoom(r.id) }, 'Löschen')));
+          h('td', {}, h('button', { onclick: () => exportPdf([r.id], status) }, 'PDF'), ' ', h('button', { onclick: () => renameRoom(r.id) }, 'Umbenennen'), ' ', h('button', { class: 'danger', onclick: () => deleteRoom(r.id) }, 'Löschen')));
       })),
     rooms.length ? null : h('p', { class: 'muted' }, 'Noch keine Räume.'),
     h('h2', {}, 'Bisherige PDF-Exporte'),
@@ -352,6 +352,13 @@ async function exportPdf(rooms, out) {
       if (j.state === 'failed') { out.textContent = 'Export fehlgeschlagen: ' + j.error; return; }
     }
   } catch (e) { out.textContent = 'Export fehlgeschlagen: ' + e.message; }
+}
+
+async function renameRoom(id) {
+  const to = prompt(`Raum „${id}“ umbenennen (Nummer und Ordnername auf dem Server):`, id)?.trim();
+  if (!to || to === id) return;
+  const r = await fetch('/api/rooms/' + enc(id) + '/rename', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: to }) });
+  showList(r.ok ? `Raum ${id} heißt jetzt ${to}.` : r.status === 409 ? 'Umbenennen fehlgeschlagen: Diesen Raum gibt es schon.' : 'Umbenennen fehlgeschlagen: ' + (await r.text()));
 }
 
 async function deleteRoom(id) {

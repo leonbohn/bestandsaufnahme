@@ -294,6 +294,46 @@ impl Store {
         Ok(())
     }
 
+    /// Rename the room folder, its annotations and its backups. Nothing is overwritten:
+    /// if any target exists, nothing is touched.
+    pub fn rename_room(&self, id: &str, new: &str) -> Result<(), Error> {
+        self.check_room(id)?;
+        if !valid_name(new) {
+            return Err(Error::BadName);
+        }
+        let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        let json = |n: &str| self.dir.join("rooms").join(format!("{n}.json"));
+        let pairs = [
+            (self.dir.join("originals").join(id), self.dir.join("originals").join(new)),
+            (json(id), json(new)),
+            (self.dir.join("backups").join(id), self.dir.join("backups").join(new)),
+        ];
+        if pairs.iter().any(|(_, to)| to.exists()) {
+            return Err(Error::Exists);
+        }
+        let mut done = vec![];
+        for (from, to) in pairs.iter().filter(|(from, _)| from.exists()) {
+            if let Err(e) = fs::rename(from, to) {
+                for (f, t) in done.into_iter().rev() {
+                    let _ = fs::rename(t, f);
+                }
+                return Err(e.into());
+            }
+            done.push((from, to));
+        }
+        // a name that was just the default of the old id follows the new id
+        if json(new).exists() {
+            let room = self.load(new)?;
+            if room.name == default_name(id) {
+                let rev = room.revision;
+                let mut room = room;
+                room.name = default_name(new);
+                self.write_room(new, rev, room)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Fresh folder per operation: `trash/<epoch secs>_<nanos>` (unique, readable, sorts by time).
     fn trash(&self) -> PathBuf {
         let d = std::time::SystemTime::now()
@@ -485,6 +525,25 @@ mod tests {
         assert_eq!(s.load("R01_Flur").unwrap().floor, "EG");
         assert!(t.path().join("backups/R01_Flur/0000000001.json").exists());
         assert!(!t.path().join("rooms/R01_Flur.json.tmp").exists());
+    }
+
+    #[test]
+    fn rename_room_moves_everything_and_never_overwrites() {
+        let t = tempfile::tempdir().unwrap();
+        let s = Store::new(t.path().to_path_buf());
+        fs::create_dir_all(t.path().join("originals/R01_Flur/W1")).unwrap();
+        fs::create_dir_all(t.path().join("originals/R02_Bad")).unwrap();
+        let r = s.load("R01_Flur").unwrap();
+        s.save("R01_Flur", 0, r).unwrap();
+        s.save("R01_Flur", 1, s.load("R01_Flur").unwrap()).unwrap(); // makes a backup
+        assert!(matches!(s.rename_room("R01_Flur", "R02_Bad"), Err(Error::Exists)));
+        assert!(matches!(s.rename_room("R01_Flur", "../x"), Err(Error::BadName)));
+        s.rename_room("R01_Flur", "R05_Diele").unwrap();
+        assert!(matches!(s.load("R01_Flur"), Err(Error::NotFound)));
+        assert!(t.path().join("originals/R05_Diele/W1").is_dir());
+        assert!(t.path().join("backups/R05_Diele").is_dir());
+        let r = s.load("R05_Diele").unwrap();
+        assert_eq!((r.name.as_str(), r.revision), ("Diele", 3));
     }
 
     fn room_with_photo(s: &Store) -> Room {
