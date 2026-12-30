@@ -66,6 +66,8 @@ struct RoomInfo {
     surfaces_done: usize,
     surfaces_missing: usize,
     surfaces_disabled: usize,
+    /// Photo count of a `photos_only` room, which has no surfaces to count.
+    photos: Option<usize>,
     issues: usize,
 }
 
@@ -91,7 +93,11 @@ async fn rooms(State(s): State<App>) -> Result<Json<Vec<RoomInfo>>, Error> {
             .into_iter()
             .map(|id| {
                 let room = s.store.load(&id)?;
-                let issues = validate(&room, &s.store.files(&id)?).len();
+                let files = s.store.files(&id)?;
+                let issues = validate(&room, &files).len();
+                let photos = room
+                    .photos_only
+                    .then(|| files.get(domain::PHOTOS).map_or(0, Vec::len));
                 let surfaces_done = room
                     .surfaces
                     .values()
@@ -119,6 +125,7 @@ async fn rooms(State(s): State<App>) -> Result<Json<Vec<RoomInfo>>, Error> {
                     name: room.name,
                     id,
                     surfaces_done,
+                    photos,
                     issues,
                 })
             })

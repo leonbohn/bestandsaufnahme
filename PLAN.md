@@ -97,6 +97,7 @@ Regeln:
   - Wird ein Pfeil gelöscht oder umsortiert, nummeriert sich alles konsistent neu.
 - **Reihenfolge** der Details im Report = Reihenfolge der Übersichtspfeile.
 - `surfaces.<Fläche>.missing: true` markiert eine nicht vorhandene Wand (offene Raumzone ohne Trennwand). Sie braucht keine Übersicht, die Validierung meldet sie nicht, im PDF steht `missing_text` (frei bearbeitbar; leer = Standard „Keine Wand vorhanden (offene Raumzone)“, bei Decke/Boden „Keine Decke vorhanden“ / „Kein Boden vorhanden“).
+- Der Raum mit dem Namen „Keller“ (`R07_Keller`; der Server setzt `photos_only`): keine Wände/Decke/Boden, nur der Ordner `F` („Fotos“). Alle Fotos kommen nummeriert ins PDF, Pfeile und Texte sind optional.
 - `surfaces.<Fläche>.no_overview: true` (Übersicht nicht nötig, z. B. Unterzug an der Grenze zu einem anderen Raum): Details ohne Übersichtspfeil werden nach den Pfeilnummern fortlaufend nummeriert (Dateinamen-Reihenfolge) und kommen ins PDF.
 - `surfaces.<Fläche>.disabled: true` lässt die Fläche ganz aus (PDF, Prüfung, Zählung); `note` an Raum, Fläche und Detail landet im PDF.
 - `surfaces.<Fläche>.poor: [Dateiname, …]` markiert minderwertige Fotos (Übersicht oder Detail); sie stehen in den offenen Punkten, bis sie ersetzt sind. Ersetzen (`POST …/photos/{surface}/{file}/replace`): das neue Foto übernimmt Pfeile und Texte, das alte kommt nach `trash/`, die Markierung entfällt.

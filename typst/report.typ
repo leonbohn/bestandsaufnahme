@@ -127,7 +127,7 @@
           columns: (105mm, 1fr), column-gutter: 6mm,
           annotated(d, d.arrows, 105mm, 110mm),
           [
-            *Detail #d.no* #h(1em) #text(size: 8pt, fill: gray)[#d.file]#label(d.id)
+            *#s.item #d.no* #h(1em) #text(size: 8pt, fill: gray)[#d.file]#label(d.id)
             #v(1mm)
             #legend(d.arrows.filter(a => a.text.trim() != "" or a.stale).map(a => (a.no, [#multi(a.text)#if a.stale [ #text(fill: red)[(Position noch offen)]]])))
             #if d.note != "" [#v(2mm) #note-box(d.note)]

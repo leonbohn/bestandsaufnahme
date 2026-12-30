@@ -1,7 +1,7 @@
 //! PDF export: build `report.json` (numbers derived, photos in export size), compile `typst/report.typ`.
 use crate::{
     cache::Cache,
-    domain::{Room, SURFACES},
+    domain::{PHOTOS, Room, SURFACES},
     store::{Error, Store},
 };
 use serde::{Deserialize, Serialize};
@@ -291,6 +291,7 @@ fn surface_title(key: &str) -> String {
     match key {
         "D" => "Decke".into(),
         "B" => "Boden".into(),
+        PHOTOS => "Fotos".into(),
         w => format!("Wand {}", &w[1..]),
     }
 }
@@ -329,10 +330,17 @@ pub async fn build_report(
         let files = store.files(id)?;
         let has = |s: &str, f: &str| files.get(s).is_some_and(|v| v.iter().any(|x| x == f));
         let mut surfaces = vec![];
-        for key in SURFACES {
-            let Some(sf) = room.surfaces.get(key).filter(|s| !s.disabled) else {
-                continue;
-            };
+        let photo_surface = room
+            .photos_only
+            .then(|| room.photo_surface(files.get(PHOTOS).map_or(&[], |v| v)));
+        let shown: Vec<_> = match &photo_surface {
+            Some(sf) => vec![(PHOTOS, sf)],
+            None => SURFACES
+                .iter()
+                .filter_map(|&k| Some((k, room.surfaces.get(k).filter(|s| !s.disabled)?)))
+                .collect(),
+        };
+        for (key, sf) in shown {
             // details in number order; unreferenced ones last, marked "?"
             let mut details: Vec<_> = sf
                 .details
@@ -383,7 +391,7 @@ pub async fn build_report(
                 p["arrows"] = Value::Array(arrows);
                 dv.push(p);
             }
-            surfaces.push(json!({ "key": key, "title": surface_title(key), "missing": sf.missing, "missing_text": sf.missing_note(key), "note": sf.note, "overviews": overviews, "details": dv }));
+            surfaces.push(json!({ "key": key, "title": surface_title(key), "item": if key == PHOTOS { "Foto" } else { "Detail" }, "missing": sf.missing, "missing_text": sf.missing_note(key), "note": sf.note, "overviews": overviews, "details": dv }));
         }
         rooms.push(json!({ "id": id, "name": room.name, "floor": room.floor, "axes": room.axes.as_ref().map(crate::domain::Axes::label).unwrap_or_default(), "note": room.note, "surfaces": surfaces }));
     }

@@ -6,6 +6,11 @@ pub const SCHEMA: u32 = 3;
 
 pub const SURFACES: [&str; 6] = ["W1", "W2", "W3", "W4", "D", "B"];
 
+/// The one unsorted photo folder of a `photos_only` room (e.g. a cellar).
+pub const PHOTOS: &str = "F";
+/// Every folder a room can have photos in.
+pub const FOLDERS: [&str; 7] = ["W1", "W2", "W3", "W4", "D", "B", PHOTOS];
+
 pub type Point = [f64; 2];
 
 /// The room is bounded by building axes: vertical ones numbered 1, 2, 3 …, horizontal ones lettered
@@ -46,6 +51,9 @@ pub struct Room {
     pub axes: Option<Axes>,
     #[serde(default)]
     pub note: String,
+    /// No walls, ceiling or floor, only the `PHOTOS` folder; every photo goes into the PDF.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub photos_only: bool,
     #[serde(default)]
     pub surfaces: BTreeMap<String, Surface>,
 }
@@ -145,6 +153,7 @@ impl Room {
             floor: String::new(),
             axes: None,
             note: String::new(),
+            photos_only: false,
             surfaces: BTreeMap::new(),
         }
     }
@@ -170,6 +179,17 @@ impl Room {
 }
 
 impl Room {
+    /// The `PHOTOS` folder as a surface in which every file is a numbered photo, annotated or not.
+    pub fn photo_surface(&self, files: &[String]) -> Surface {
+        let mut s = self.surfaces.get(PHOTOS).cloned().unwrap_or_default();
+        s.overviews.clear();
+        s.no_overview = true;
+        for f in files {
+            s.details.entry(f.clone()).or_default();
+        }
+        s
+    }
+
     /// Take a photo out of a surface's annotations: drops its overview (with the arrows on it),
     /// unlinks overview arrows pointing at it and returns its detail data.
     pub fn detach_photo(&mut self, surface: &str, file: &str) -> Option<Detail> {
@@ -326,7 +346,7 @@ pub fn valid_name(s: &str) -> bool {
 }
 
 pub fn valid_surface(s: &str) -> bool {
-    SURFACES.contains(&s)
+    FOLDERS.contains(&s)
 }
 
 /// Human name from a folder id: `R01_Flur` -> `Flur`.
@@ -368,6 +388,37 @@ pub fn validate(room: &Room, files: &BTreeMap<String, Vec<String>>) -> Vec<Issue
         add(s, None, "unbekannte Fläche");
     }
     let empty = Surface::default();
+    // photos in a folder the room doesn't use would silently miss in the PDF
+    for key in FOLDERS {
+        if (key == PHOTOS) != room.photos_only {
+            let hint = if room.photos_only {
+                "Foto nach „Fotos“ verschieben (Raum hat nur Fotos)"
+            } else {
+                "Foto in eine Fläche verschieben"
+            };
+            for p in files.get(key).into_iter().flatten() {
+                add(key, Some(p), hint);
+            }
+        }
+    }
+    if room.photos_only {
+        let surf = room.surfaces.get(PHOTOS).unwrap_or(&empty);
+        let photos: &[String] = files.get(PHOTOS).map_or(&[], |v| v);
+        if photos.is_empty() {
+            add(PHOTOS, None, "Noch keine Fotos");
+        }
+        for p in photos {
+            if surf.poor.contains(p) {
+                add(PHOTOS, Some(p), "Foto minderwertig – neu aufnehmen und ersetzen");
+            }
+            let stale = surf
+                .details
+                .get(p)
+                .map_or(0, |d| d.arrows.iter().filter(|a| a.stale).count());
+            stale_issue(&mut add, PHOTOS, p, stale);
+        }
+        return out;
+    }
     for key in SURFACES {
         let surf = room.surfaces.get(key).unwrap_or(&empty);
         if surf.disabled || surf.missing {
@@ -796,6 +847,21 @@ mod tests {
         // W2 is missing and B is switched off: only the untouched walls are open
         let open: Vec<_> = issues.iter().map(|i| i.surface.as_str()).collect();
         assert_eq!(open, ["W1", "W3", "W4", "D"]);
+    }
+
+    #[test]
+    fn photos_only_room_needs_no_annotations() {
+        let mut room = Room::new("Keller");
+        room.photos_only = true;
+        let files = |k: &str| BTreeMap::from([(k.to_string(), vec!["a.jpg".to_string()])]);
+        assert!(validate(&room, &files("F")).is_empty());
+        let open: Vec<_> = validate(&room, &files("W1"))
+            .into_iter()
+            .map(|i| i.surface)
+            .collect();
+        assert_eq!(open, ["W1", "F"]); // stray wall photo, and no photo
+        let s = room.photo_surface(&["b.jpg".into(), "a.jpg".into()]);
+        assert_eq!(s.detail_label("b.jpg").as_deref(), Some("2"));
     }
 
     #[test]

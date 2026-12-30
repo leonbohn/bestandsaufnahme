@@ -1,5 +1,5 @@
 //! Filesystem store: rooms from `originals/`, annotations in `rooms/<id>.json`, atomic save with backups.
-use crate::domain::{Room, SURFACES, default_name, valid_name, valid_surface};
+use crate::domain::{FOLDERS, Room, default_name, valid_name, valid_surface};
 use std::{collections::BTreeMap, fs, io::Write, path::PathBuf, sync::Mutex};
 
 const KEEP_BACKUPS: usize = 50;
@@ -161,7 +161,7 @@ impl Store {
     pub fn files(&self, id: &str) -> Result<BTreeMap<String, Vec<String>>, Error> {
         self.check_room(id)?;
         let mut out = BTreeMap::new();
-        for s in SURFACES {
+        for s in FOLDERS {
             let Ok(rd) = fs::read_dir(self.dir.join("originals").join(id).join(s)) else {
                 continue;
             };
@@ -376,6 +376,11 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Room::new(&default_name(id))),
             Err(e) => Err(e.into()),
         }
+        // the cellar is the one room without surfaces; decided by its name, never by the stored flag
+        .map(|mut r| {
+            r.photos_only = default_name(id).eq_ignore_ascii_case("keller");
+            r
+        })
     }
 
     /// Save if `expected` matches the stored revision; returns the saved room with the bumped revision.
@@ -593,6 +598,17 @@ mod tests {
             s.move_photo("R01_Flur", moved.revision, "W3", "W3", "a.jpg"),
             Err(Error::BadName)
         ));
+    }
+
+    #[test]
+    fn only_the_cellar_is_photos_only() {
+        let t = tempfile::tempdir().unwrap();
+        let s = Store::new(t.path().to_path_buf());
+        for id in ["R07_Keller", "R08_Kellerflur"] {
+            fs::create_dir_all(t.path().join("originals").join(id)).unwrap();
+        }
+        assert!(s.load("R07_Keller").unwrap().photos_only);
+        assert!(!s.load("R08_Kellerflur").unwrap().photos_only);
     }
 
     #[test]
