@@ -50,18 +50,56 @@ const imgs = () => {
 const isOvFile = (f) => ovs().some((o) => o.file === f);
 const curImg = () => imgs().find((i) => i.file === st.file);
 const ensureSurf = () => (st.room.surfaces[st.surface] ??= { overviews: [], details: {}, missing: false, disabled: false, missing_text: '', no_overview: false, poor: [], note: '' });
-// Numbers continue across a surface's overviews, in overview order.
-// Same rule as `Surface::detail_number` on the server.
+// Numbers continue across a surface's overviews, in overview order; several photos of one arrow
+// get letters (3a, 3b). Same rule as `Surface::detail_label` on the server.
+const allArrows = (sf) => (sf?.overviews ?? []).flatMap((o) => o.arrows);
 const detailNo = (sf, file) => {
-  const arrows = (sf?.overviews ?? []).flatMap((o) => o.arrows);
-  const i = arrows.findIndex((a) => a.detail === file);
-  if (i >= 0) return i + 1;
+  const arrows = allArrows(sf);
+  const pointedAt = (f, upto = arrows.length) => arrows.slice(0, upto).some((a) => a.details.includes(f));
+  const i = arrows.findIndex((a) => a.details.includes(file));
+  if (i >= 0) {
+    const own = arrows[i].details.filter((f) => !pointedAt(f, i));
+    const k = own.indexOf(file);
+    return `${i + 1}${own.length < 2 ? '' : k < 26 ? String.fromCharCode(97 + k) : 'z' + k}`;
+  }
   if (sf?.no_overview && sf.details?.[file]) {
-    const free = Object.keys(sf.details).filter((f) => !arrows.some((a) => a.detail === f)).sort(byOrder(sf));
-    return arrows.length + free.indexOf(file) + 1;
+    const free = Object.keys(sf.details).filter((f) => !pointedAt(f)).sort(byOrder(sf));
+    return String(arrows.length + free.indexOf(file) + 1);
   }
   return null;
 };
+// A photo nobody links any more and that carries nothing is just an unused photo again.
+function pruneDetail(file) {
+  const sf = surf(), d = sf.details[file];
+  if (d && !sf.no_overview && !d.arrows.length && !d.note && !allArrows(sf).some((a) => a.details.includes(file))) delete sf.details[file];
+}
+function toggleLink(a, file) {
+  const i = a.details.indexOf(file);
+  if (i < 0) {
+    a.details.push(file);
+    ensureSurf().details[file] ??= { arrows: [], note: '' };
+  } else {
+    a.details.splice(i, 1);
+    pruneDetail(file);
+  }
+  touch();
+  renderAll();
+}
+const linkArrow = () => ovCur()?.arrows.find((a) => a.id === st.link);
+function setLink(id) {
+  st.link = st.link === id ? null : id;
+  if (st.link) st.sel = id;
+  renderAll();
+}
+function removeArrow(id) {
+  const l = arrowsW(), i = l.findIndex((a) => a.id === id);
+  if (i < 0) return;
+  const [a] = l.splice(i, 1);
+  a.details?.forEach(pruneDetail);
+  st.sel = null;
+  touch();
+  renderAll();
+}
 const ovOffset = () => {
   let n = 0;
   for (const o of ovs()) { if (o.file === st.file) break; n += o.arrows.length; }
@@ -371,17 +409,23 @@ async function deleteRoom(id) {
 
 /* ---------- room page ---------- */
 async function openRoom(id, surface, file) {
-  const [r, cfg, lab] = await Promise.all([fetch('/api/rooms/' + enc(id)), fetch('/api/config'), fetch('/api/labels')]);
+  const [r, cfg, lab, all] = await Promise.all([fetch('/api/rooms/' + enc(id)), fetch('/api/config'), fetch('/api/labels'), fetch('/api/rooms')]);
   if (!r.ok) { alert('Raum nicht ladbar: ' + (await r.text())); location.hash = ''; return; }
   const d = await r.json();
   st = { id, room: d.room, images: d.images, surface: SURFACES.includes(surface) ? surface : 'W1', file: file || null,
-    config: await cfg.json(), labels: lab.ok ? await lab.json() : {}, sel: null, open: {}, dirty: false, saving: false, conflict: false };
+    config: await cfg.json(), labels: lab.ok ? await lab.json() : {}, sel: null, link: null, open: {}, dirty: false, saving: false, conflict: false };
   if (!curImg()) st.file = ovs()[0]?.file ?? imgs()[0]?.file ?? null;
+  const ids = all.ok ? (await all.json()).map((x) => x.id) : [];
+  const pos = ids.indexOf(id);
+  const step = (d, label) => {
+    const to = pos < 0 ? undefined : ids[pos + d];
+    return h('button', { disabled: !to, title: to ?? 'Kein weiterer Raum', 'aria-label': label, onclick: () => { location.hash = '#/r/' + enc(to); } }, d < 0 ? '◀' : '▶');
+  };
   $('#app').replaceChildren(
     h('div', { id: 'room' },
       h('header', {},
         h('a', { href: '#' }, '← Räume'),
-        h('b', {}, id),
+        h('span', { class: 'room-nav' }, step(-1, 'Vorheriger Raum'), h('b', {}, id), step(1, 'Nächster Raum')),
         h('input', { value: st.room.name, placeholder: 'Name', oninput: (e) => { st.room.name = e.target.value; touch(); } }),
         h('input', { value: st.room.floor, placeholder: 'Geschoss', size: 6, oninput: (e) => { st.room.floor = e.target.value; touch(); } }),
         h('span', { id: 'axes' }),
@@ -449,12 +493,14 @@ function go(surface, file) {
   st.surface = surface;
   st.file = file ?? ovs()[0]?.file ?? imgs()[0]?.file ?? null;
   st.sel = null;
+  st.link = null;
   history.replaceState(null, '', `#/r/${enc(st.id)}/${surface}` + (st.file ? '/' + enc(st.file) : ''));
   renderStage();
   renderAll();
 }
 
 function renderAll() {
+  if (st.link && (st.link !== st.sel || !linkArrow())) st.link = null;
   renderTabs(); renderThumbs(); renderBar(); renderHint(); renderSide(); renderSvg(); renderNotes();
 }
 
@@ -553,7 +599,9 @@ function renderThumbs() {
     const oi = (sf?.overviews ?? []).findIndex((o) => o.file === im.file);
     const isO = oi >= 0;
     const no = detailNo(sf, im.file);
-    const cls = ['thumb', isO ? 'ov' : no ? 'det' : '', im.file === st.file ? 'cur' : '', isPoor(im.file) ? 'poor' : ''].join(' ');
+    const link = linkArrow();
+    const linked = link?.details.includes(im.file);
+    const cls = ['thumb', isO ? 'ov' : no ? 'det' : '', im.file === st.file ? 'cur' : '', isPoor(im.file) ? 'poor' : '', linked ? 'linked' : link ? 'linkable' : ''].join(' ');
     return h('div', {
       class: cls, title: im.file, draggable: 'true',
       ondragstart: (e) => { dragPhoto = im.file; e.dataTransfer.setData('text/x-bea-photo', im.file); },
@@ -572,10 +620,10 @@ function renderThumbs() {
         dragPhoto = null; clearDropMarks();
         reorderPhoto(f, im.file, before);
       },
-      onclick: () => (isOv() && st.sel && !isO ? assign(im.file) : go(st.surface, im.file)),
-      ondblclick: () => go(st.surface, im.file),
+      onclick: () => { if (!linkArrow()) go(st.surface, im.file); else if (!isO) toggleLink(linkArrow(), im.file); },
     }, h('img', { src: `/img/thumb/${im.thumb}.jpg`, loading: 'lazy', draggable: 'false' }),
       isO ? h('span', { class: 'badge ov-badge' }, '🗺 Übersicht' + (ovs().length > 1 ? ' ' + (oi + 1) : '')) : no ? h('span', { class: 'badge' }, String(no)) : null,
+      linked ? h('span', { class: 'badge link-badge' }, '⚓') : null,
       isPoor(im.file) ? h('span', { class: 'badge warn', title: 'minderwertig' }, '⚠') : null);
   }));
 }
@@ -584,6 +632,13 @@ function renderThumbs() {
 function renderHint() {
   const hint = $('#hint');
   hint.replaceChildren();
+  const link = linkArrow();
+  if (link) {
+    hint.append(h('div', { class: 'link-hint' },
+      h('b', {}, `⚓ Verknüpfen mit Pfeil ${numberOf(arrows().indexOf(link))}: `),
+      'Detailfotos in der Fotoliste anklicken (nochmal = lösen). ',
+      h('button', { class: 'primary', onclick: () => setLink(link.id) }, 'Fertig (Esc)')));
+  }
   if (st.file && !isOv() && !surf()?.no_overview && !detailNo(surf(), st.file)) {
     hint.append(h('div', { class: 'replace-hint' },
       h('b', {}, '⚠ Keine Übersicht für dieses Foto – Nummern erscheinen als „?“.'),
@@ -645,12 +700,12 @@ function renderBar() {
     h('button', { class: 'danger', onclick: () => deletePhoto(st.file) }, 'Foto löschen')));
   if (isOv()) {
     const i = ovs().indexOf(ovCur());
-    bar.append(h('span', { class: 'muted' }, 'Übersicht · Pfeil markieren, dann Thumbnail anklicken = Detail zuordnen'),
+    bar.append(h('span', { class: 'muted' }, 'Übersicht · ⚓ am Pfeil = Detailfotos verknüpfen'),
       h('button', { onclick: () => moveOverview(-1), disabled: i === 0, title: 'früher nummerieren' }, '◀'),
       h('button', { onclick: () => moveOverview(1), disabled: i === ovs().length - 1, title: 'später nummerieren' }, '▶'),
       h('button', { onclick: removeOverview }, 'Übersicht entfernen'));
   } else {
-    const back = ovs().find((o) => o.arrows.some((a) => a.detail === st.file)) ?? ovs()[0];
+    const back = ovs().find((o) => o.arrows.some((a) => a.details.includes(st.file))) ?? ovs()[0];
     if (back) bar.append(h('button', { onclick: () => go(st.surface, back.file) }, '← Übersicht'));
     const rest = imgs().filter((i) => !isOvFile(i.file)), pos = rest.findIndex((i) => i.file === st.file);
     bar.append(h('button', { title: 'Foto in der Liste nach vorn (oder Thumbnails ziehen)', disabled: pos <= 0, onclick: () => shiftPhoto(-1) }, '◀'),
@@ -729,6 +784,7 @@ function removeOverview() {
   const o = ovCur();
   if (o.arrows.length && !confirm('Übersicht entfernen? Ihre Pfeile gehen verloren, zugeordnete Details bleiben ohne Übersichtspfeil.')) return;
   surf().overviews.splice(ovs().indexOf(o), 1);
+  o.arrows.flatMap((a) => a.details).forEach(pruneDetail);
   touch();
   st.sel = null;
   renderAll();
@@ -738,15 +794,6 @@ function removeOverview() {
 function moveOverview(d) {
   const l = surf().overviews, i = l.indexOf(ovCur());
   [l[i], l[i + d]] = [l[i + d], l[i]];
-  touch();
-  renderAll();
-}
-
-function assign(file) {
-  const a = ovCur()?.arrows.find((x) => x.id === st.sel);
-  if (!a) return;
-  a.detail = file;
-  (ensureSurf().details[file] ??= { arrows: [], note: '' });
   touch();
   renderAll();
 }
@@ -769,20 +816,28 @@ function renderSide() {
       h('div', { class: 'row' },
         h('span', { class: 'no' }, numberOf(i), a.stale ? h('span', { class: 'stale-mark', title: 'Position neu setzen' }, ' ↻') : null),
         h('div', { class: 'ta-wrap' }, h('textarea', {
-          rows: 1, placeholder: (isOv() ? 'Text (falls ohne Detail)' : 'Beschreibung') + (coarse ? '' : ' · Umschalt+Enter = neue Zeile'),
+          rows: 1, placeholder: (isOv() ? 'Beschreibung' : 'Beschreibung (optional)') + (coarse ? '' : ' · Umschalt+Enter = neue Zeile'),
           oninput: (e) => { a.label = e.target.value; autosize(e.target); touch(); },
           onfocus: () => select(a.id),
           onkeydown: (e) => {
             if (e.key === 'Escape' || (e.key === 'Enter' && !e.shiftKey && !coarse)) { e.preventDefault(); e.target.blur(); }
           },
         }, a.label ?? ''), h('div', { class: 'suggest', hidden: true })),
+        isOv() ? h('button', {
+          class: 'anchor' + (a.id === st.link ? ' on' : ''), title: 'Detailfotos verknüpfen', 'aria-label': 'Detailfotos verknüpfen', 'aria-pressed': String(a.id === st.link),
+          onclick: (e) => { e.stopPropagation(); setLink(a.id); },
+        }, '⚓') : null,
         h('button', { title: 'nach oben', disabled: i === 0, onclick: move(-1) }, '↑'),
         h('button', { title: 'nach unten', disabled: i === list.length - 1, onclick: move(1) }, '↓'),
-        h('button', { title: 'löschen', onclick: () => { arrowsW().splice(i, 1); st.sel = null; touch(); renderAll(); } }, '✕')),
-      isOv() ? h('div', { class: 'detail' }, a.detail
-        ? [h('a', { href: '#', class: 'detail-link', onclick: (e) => { e.preventDefault(); go(st.surface, a.detail); } }, `→ ${a.detail}`), ' ',
-          h('button', { onclick: () => { a.detail = null; touch(); renderAll(); } }, 'lösen')]
-        : h('em', { class: 'muted' }, 'Kein Detail – Pfeil markiert lassen und Thumbnail anklicken')) : null));
+        h('button', { title: 'löschen', onclick: (e) => { e.stopPropagation(); removeArrow(a.id); } }, '✕')),
+      a.details?.length ? h('div', { class: 'children' }, a.details.map((f) => {
+        const im = imgs().find((x) => x.file === f);
+        return h('div', { class: 'child' },
+          h('a', { href: '#', title: f, onclick: (e) => { e.preventDefault(); e.stopPropagation(); go(st.surface, f); } },
+            im ? h('img', { src: `/img/thumb/${im.thumb}.jpg`, alt: f }) : f,
+            h('span', {}, `Detail ${detailNo(surf(), f)}`)),
+          h('button', { title: 'Verknüpfung lösen', 'aria-label': `${f} lösen`, onclick: (e) => { e.stopPropagation(); toggleLink(a, f); } }, '✕'));
+      })) : null));
   });
   side.querySelectorAll('.ta-wrap').forEach((w, i) => attachSuggest(w.querySelector('textarea'), w.querySelector('.suggest'), list[i]));
   side.querySelectorAll('textarea').forEach(autosize); // needs the elements in the DOM
@@ -873,6 +928,11 @@ const autosize = (el) => { el.style.height = 'auto'; el.style.height = el.scroll
 
 function select(id) {
   st.sel = id;
+  if (st.link && st.link !== id) { // picking another arrow ends link mode; keep the side panel (focus)
+    st.link = null;
+    document.querySelectorAll('#side .anchor').forEach((b) => { b.classList.remove('on'); b.setAttribute('aria-pressed', 'false'); });
+    renderThumbs(); renderHint();
+  }
   document.querySelectorAll('#side .arrow').forEach((r) => r.classList.toggle('sel', r.dataset.id === id));
   renderSvg();
 }
@@ -959,10 +1019,11 @@ function onDown(e) {
       touch();
       renderBar();
     }
-    const a = isOv() ? { id: rid(), from: p, to: p, detail: null, label: '' } : { id: rid(), from: p, to: p, label: '' };
+    const a = isOv() ? { id: rid(), from: p, to: p, details: [], label: '' } : { id: rid(), from: p, to: p, label: '' };
     if (tool === 'area') a.area = true;
     arrowsW().push(a);
     st.sel = a.id;
+    if (st.link) { st.link = null; renderThumbs(); renderHint(); }
     drag = { id: a.id, end: 'to', created: true, moved: false };
     renderSvg();
   }
@@ -1085,18 +1146,19 @@ addEventListener('keydown', (e) => {
     if (n) go(st.surface, n.file);
     e.preventDefault();
   } else if (/^[1-6]$/.test(e.key)) go(SURFACES[+e.key - 1]);
-  else if (e.key === 'Escape') { st.sel = null; markDeselect(); }
+  else if (e.key === 'Escape') { if (st.link) setLink(st.link); else select(null); }
   else if (e.key === 'Delete' && st.sel) {
-    const l = arrowsW();
-    l.splice(l.findIndex((a) => a.id === st.sel), 1);
-    st.sel = null; touch(); renderAll();
+    removeArrow(st.sel);
   }
 });
-function markDeselect() { select(null); }
 
 /* ---------- routing ---------- */
 async function route() {
-  if (st?.dirty) await save();
+  if (st && !(await flush()) && !st.conflict) {
+    alert('Die letzten Änderungen konnten nicht gespeichert werden.');
+    history.replaceState(null, '', '#/r/' + enc(st.id));
+    return;
+  }
   if (location.hash === '#/intro') return showIntro();
   const m = location.hash.match(/^#\/r\/([^/]+)(?:\/([^/]+)(?:\/(.+))?)?$/);
   if (m) openRoom(decodeURIComponent(m[1]), m[2], m[3] && decodeURIComponent(m[3]));

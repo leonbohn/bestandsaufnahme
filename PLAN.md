@@ -58,7 +58,7 @@ $DATA_DIR/
 
 ```json
 {
-  "schema": 2,
+  "schema": 3,
   "revision": 17,
   "name": "Flur",
   "floor": "EG",
@@ -69,7 +69,7 @@ $DATA_DIR/
         {
           "file": "IMG_4700.jpg",
           "arrows": [
-            { "id": "a7f3", "from": [0.21, 0.40], "to": [0.35, 0.52], "detail": "IMG_4711.jpg" }
+            { "id": "a7f3", "from": [0.21, 0.40], "to": [0.35, 0.52], "details": ["IMG_4711.jpg"], "label": "" }
           ]
         }
       ],
@@ -91,7 +91,8 @@ Regeln:
 - **Koordinaten** relativ (0–1) zum **orientierungskorrigierten** Bild (siehe §5). `from` = Pfeilende (dort sitzt die Nummer), `to` = Spitze.
 - **IDs sind stabil** (kurze zufällige IDs). **Anzeigenummern werden immer abgeleitet**, nie gespeichert:
   - Übersichtspfeil-Nr. = Position in `overviews[].arrows` (1-basiert), **fortlaufend über alle Übersichten der Fläche** in Reihenfolge von `overviews`.
-  - Detailbild-Nr. = Nr. des Übersichtspfeils, der darauf verweist.
+  - Detailbild-Nr. = Nr. des ersten Übersichtspfeils, der darauf verweist; hat der Pfeil mehrere Details (beliebig viele, auch keins), dann mit Buchstabe (`3a`, `3b`, Reihenfolge der Auswahl).
+  - Der Text an Detailpfeilen ist optional (ohne Text: im PDF nur der Pfeil).
   - Detailpfeil-Nr. = `<Detail-Nr>.<Position>`.
   - Wird ein Pfeil gelöscht oder umsortiert, nummeriert sich alles konsistent neu.
 - **Reihenfolge** der Details im Report = Reihenfolge der Übersichtspfeile.

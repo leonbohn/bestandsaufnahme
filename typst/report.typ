@@ -44,10 +44,13 @@
         place(top + left, line(start: (x1, y1), end: (bx, by), stroke: (paint: red, thickness: 1.5pt)))
         place(top + left, polygon(fill: red, (x2, y2), (bx - uy * half, by + ux * half), (bx + uy * half, by - ux * half)))
       }
-      place(top + left, dx: x1 - r, dy: y1 - r, circle(
-        radius: r, fill: white, stroke: (paint: col, thickness: 1pt), inset: 0pt,
-        align(center + horizon, text(size: 8pt, weight: "bold", fill: black, a.no)),
-      ))
+      // a detail arrow without text speaks for itself: no number, no legend entry
+      if "targets" in a or a.text.trim() != "" {
+        place(top + left, dx: x1 - r, dy: y1 - r, circle(
+          radius: r, fill: white, stroke: (paint: col, thickness: 1pt), inset: 0pt,
+          align(center + horizon, text(size: 8pt, weight: "bold", fill: black, a.no)),
+        ))
+      }
     }
   })
 }
@@ -56,10 +59,10 @@
 
 #let page-of(id) = context counter(page).at(label(id)).first()
 
-// "-> Detail 3 (S. 12)", a link to the detail page when there is one
-#let target(a) = if a.target_id != none {
-  link(label(a.target_id))[→ #a.target (S. #page-of(a.target_id))]
-} else if a.target != "" [→ #a.target]
+// "-> Detail 3a (S. 12), -> Detail 3b (S. 13)", links to the detail pages
+#let targets(list) = list.map(t => if t.id != none {
+  link(label(t.id))[→ #t.text (S. #page-of(t.id))]
+} else [→ #t.text]).join(", ")
 
 // Texts may contain line breaks (shift+enter in the app)
 #let multi(t) = t.split("\n").join(linebreak())
@@ -112,7 +115,7 @@
         #v(1mm)
         #align(center, annotated(o, o.arrows, 180mm, 120mm))
         #v(2mm)
-        #legend(o.arrows.map(a => (a.no, [#multi(a.text)#if a.stale [ #text(fill: red)[(Position noch offen)]]#if a.target != "" and a.text != "" [ – ]#target(a)])))
+        #legend(o.arrows.map(a => (a.no, [#multi(a.text)#if a.stale [ #text(fill: red)[(Position noch offen)]]#if a.targets.len() > 0 and a.text != "" [ – ]#targets(a.targets)])))
       ]
       #v(4mm)
     ]
@@ -126,7 +129,7 @@
           [
             *Detail #d.no* #h(1em) #text(size: 8pt, fill: gray)[#d.file]#label(d.id)
             #v(1mm)
-            #legend(d.arrows.map(a => (a.no, [#multi(a.text)#if a.stale [ #text(fill: red)[(Position noch offen)]]])))
+            #legend(d.arrows.filter(a => a.text.trim() != "" or a.stale).map(a => (a.no, [#multi(a.text)#if a.stale [ #text(fill: red)[(Position noch offen)]]])))
             #if d.note != "" [#v(2mm) #note-box(d.note)]
           ],
         )

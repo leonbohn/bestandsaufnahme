@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 
 pub const SURFACES: [&str; 6] = ["W1", "W2", "W3", "W4", "D", "B"];
 
@@ -97,7 +97,12 @@ pub struct OverviewArrow {
     pub id: String,
     pub from: Point,
     pub to: Point,
-    pub detail: Option<String>,
+    /// Detail photos of this arrow, any number; their order decides the letters (3a, 3b, …).
+    #[serde(default)]
+    pub details: Vec<String>,
+    /// Schema 2 allowed one detail; read only, folded into `details` by `Room::normalize`.
+    #[serde(default, skip_serializing)]
+    pub(crate) detail: Option<String>,
     #[serde(default)]
     pub label: String,
     /// The photo was replaced: the position belongs to the old picture and has to be set again.
@@ -152,6 +157,13 @@ impl Room {
             if let Some(o) = s.overview.take() {
                 s.overviews.insert(0, o);
             }
+            for a in s.overviews.iter_mut().flat_map(|o| o.arrows.iter_mut()) {
+                if let Some(d) = a.detail.take()
+                    && !a.details.contains(&d)
+                {
+                    a.details.push(d);
+                }
+            }
         }
         self.schema = SCHEMA;
     }
@@ -165,9 +177,7 @@ impl Room {
         s.overviews.retain(|o| o.file != file);
         s.order.retain(|f| f != file);
         for a in s.overviews.iter_mut().flat_map(|o| o.arrows.iter_mut()) {
-            if a.detail.as_deref() == Some(file) {
-                a.detail = None;
-            }
+            a.details.retain(|d| d != file);
         }
         s.details.remove(file)
     }
@@ -215,9 +225,10 @@ impl Room {
                 o.file = new.into();
             }
             for a in s.overviews.iter_mut().flat_map(|o| o.arrows.iter_mut()) {
-                if a.detail.as_deref() == Some(old) {
-                    a.detail = Some(new.into());
-                }
+                a.details
+                    .iter_mut()
+                    .filter(|d| *d == old)
+                    .for_each(|d| *d = new.into());
             }
             if let Some(d) = s.details.remove(old) {
                 s.details.insert(new.into(), d);
@@ -252,22 +263,35 @@ impl Surface {
         }
     }
 
-    /// Number of a detail image = 1-based position of the first overview arrow pointing at it,
-    /// counted across all overviews in order. On `no_overview` surfaces, details without such an
-    /// arrow follow after the last arrow number, in file name order.
-    pub fn detail_number(&self, file: &str) -> Option<usize> {
+    /// Where a detail image sits: (number of the first overview arrow pointing at it, counted
+    /// across all overviews in order; its index among that arrow's photos if it has several).
+    /// On `no_overview` surfaces, details without such an arrow follow after the last arrow
+    /// number, in file name order.
+    pub fn detail_pos(&self, file: &str) -> Option<(usize, Option<usize>)> {
         let arrows: Vec<_> = self.overviews.iter().flat_map(|o| &o.arrows).collect();
-        let pointed_at = |f: &str| arrows.iter().any(|a| a.detail.as_deref() == Some(f));
+        let pointed_at =
+            |upto: usize, f: &str| arrows[..upto].iter().any(|a| a.details.iter().any(|d| d == f));
         if let Some(i) = arrows
             .iter()
-            .position(|a| a.detail.as_deref() == Some(file))
+            .position(|a| a.details.iter().any(|d| d == file))
         {
-            return Some(i + 1);
+            // photos an earlier arrow already numbered don't count here
+            let own: Vec<_> = arrows[i]
+                .details
+                .iter()
+                .filter(|d| !pointed_at(i, d))
+                .collect();
+            let k = own.iter().position(|d| *d == file)?;
+            return Some((i + 1, (own.len() > 1).then_some(k)));
         }
         if !self.no_overview || !self.details.contains_key(file) {
             return None;
         }
-        let mut free: Vec<&String> = self.details.keys().filter(|f| !pointed_at(f)).collect();
+        let mut free: Vec<&String> = self
+            .details
+            .keys()
+            .filter(|f| !pointed_at(arrows.len(), f))
+            .collect();
         free.sort_by_key(|f| {
             (
                 self.order
@@ -278,16 +302,17 @@ impl Surface {
             )
         });
         let k = free.iter().position(|f| *f == file)?;
-        Some(arrows.len() + k + 1)
+        Some((arrows.len() + k + 1, None))
     }
 
-    /// Display numbers of a detail image's arrows ("3.1", "3.2", ...); empty if unreferenced.
-    #[allow(dead_code)] // used by the export (M7)
-    pub fn detail_arrow_numbers(&self, file: &str) -> Vec<String> {
-        let (Some(n), Some(d)) = (self.detail_number(file), self.details.get(file)) else {
-            return vec![];
-        };
-        (1..=d.arrows.len()).map(|i| format!("{n}.{i}")).collect()
+    /// Display number of a detail image: "3", or "3a", "3b" when arrow 3 has several.
+    /// Keep in sync with `detailNo` in web/app.js.
+    pub fn detail_label(&self, file: &str) -> Option<String> {
+        self.detail_pos(file).map(|(n, k)| match k {
+            None => n.to_string(),
+            Some(k) if k < 26 => format!("{n}{}", (b'a' + k as u8) as char),
+            Some(k) => format!("{n}z{k}"),
+        })
     }
 }
 
@@ -387,23 +412,20 @@ pub fn validate(room: &Room, files: &BTreeMap<String, Vec<String>>) -> Vec<Issue
             );
         }
         for a in surf.overviews.iter().flat_map(|o| &o.arrows) {
-            match &a.detail {
-                Some(d) if !has(key, d) => add(key, Some(d), "Datei fehlt"),
-                Some(d) if !surf.details.contains_key(d) => {
-                    add(key, Some(d), "Detail ohne Annotation")
+            if a.details.is_empty() && a.label.trim().is_empty() {
+                add(key, None, "Übersichtspfeil ohne Detail und Text");
+            }
+            for d in &a.details {
+                if !has(key, d) {
+                    add(key, Some(d), "Datei fehlt");
+                } else if !surf.details.contains_key(d) {
+                    add(key, Some(d), "Detail ohne Annotation");
                 }
-                None if a.label.trim().is_empty() => {
-                    add(key, None, "Übersichtspfeil ohne Detail und Text")
-                }
-                _ => {}
             }
         }
         for (f, d) in &surf.details {
-            if surf.detail_number(f).is_none() {
+            if surf.detail_pos(f).is_none() {
                 add(key, Some(f), "Detail ohne Übersichtspfeil");
-            }
-            if d.arrows.iter().any(|a| a.label.trim().is_empty()) {
-                add(key, Some(f), "Pfeil ohne Text");
             }
             stale_issue(
                 &mut add,
@@ -433,7 +455,8 @@ mod tests {
             id: id.into(),
             from: [0., 0.],
             to: [1., 1.],
-            detail: detail.map(Into::into),
+            details: detail.map(Into::into).into_iter().collect(),
+            detail: None,
             label: String::new(),
         }
     }
@@ -470,12 +493,34 @@ mod tests {
     #[test]
     fn numbering_derives_from_arrow_order() {
         let mut s = surface();
-        assert_eq!(s.detail_number("b.jpg"), Some(2));
-        assert_eq!(s.detail_arrow_numbers("b.jpg"), ["2.1", "2.2"]);
+        assert_eq!(s.detail_label("b.jpg").as_deref(), Some("2"));
+        assert_eq!(s.detail_label("b.jpg").as_deref(), Some("2"));
         s.overviews[0].arrows.remove(0); // delete arrow 1 -> renumber
-        assert_eq!(s.detail_number("b.jpg"), Some(1));
-        assert_eq!(s.detail_arrow_numbers("b.jpg"), ["1.1", "1.2"]);
-        assert_eq!(s.detail_number("a.jpg"), None);
+        assert_eq!(s.detail_label("b.jpg").as_deref(), Some("1"));
+        assert_eq!(s.detail_pos("a.jpg"), None);
+    }
+
+    #[test]
+    fn several_details_per_arrow_get_letters() {
+        let mut s = surface(); // arrow 1 -> a.jpg, arrow 2 -> b.jpg
+        s.overviews[0].arrows[1].details =
+            vec!["a.jpg".into(), "b.jpg".into(), "c.jpg".into()];
+        assert_eq!(s.detail_label("a.jpg").as_deref(), Some("1"), "first arrow wins");
+        assert_eq!(s.detail_label("b.jpg").as_deref(), Some("2a"));
+        assert_eq!(s.detail_label("c.jpg").as_deref(), Some("2b"));
+    }
+
+    #[test]
+    fn schema_2_single_detail_is_migrated() {
+        let old = r#"{"schema":2,"revision":1,"name":"X","surfaces":{"W1":{"overviews":[
+            {"file":"o.jpg","arrows":[{"id":"a","from":[0,0],"to":[1,1],"detail":"d.jpg"},
+            {"id":"b","from":[0,0],"to":[1,1],"detail":null}]}],"details":{}}}}"#;
+        let mut r: Room = serde_json::from_str(old).unwrap();
+        r.normalize();
+        let arrows = &r.surfaces["W1"].overviews[0].arrows;
+        assert_eq!(arrows[0].details, ["d.jpg"]);
+        assert!(arrows[1].details.is_empty());
+        assert!(!serde_json::to_string(&r).unwrap().contains("\"detail\""));
     }
 
     #[test]
@@ -486,10 +531,10 @@ mod tests {
             arrows: vec![oa("3", Some("c.jpg")), oa("4", None)],
         });
         s.details.insert("c.jpg".into(), Detail::default());
-        assert_eq!(s.detail_number("c.jpg"), Some(3));
+        assert_eq!(s.detail_label("c.jpg").as_deref(), Some("3"));
         s.overviews.swap(0, 1); // second photo first: its arrows come first now
-        assert_eq!(s.detail_number("c.jpg"), Some(1));
-        assert_eq!(s.detail_number("a.jpg"), Some(3));
+        assert_eq!(s.detail_label("c.jpg").as_deref(), Some("1"));
+        assert_eq!(s.detail_label("a.jpg").as_deref(), Some("3"));
     }
 
     #[test]
@@ -498,22 +543,22 @@ mod tests {
         s.details.insert("c.jpg".into(), Detail::default());
         s.details.insert("d.jpg".into(), Detail::default());
         assert_eq!(
-            s.detail_number("c.jpg"),
+            s.detail_pos("c.jpg"),
             None,
             "needs an overview arrow by default"
         );
         s.no_overview = true;
         assert_eq!(
-            s.detail_number("b.jpg"),
-            Some(2),
+            s.detail_label("b.jpg").as_deref(),
+            Some("2"),
             "arrows keep their numbers"
         );
-        assert_eq!(s.detail_number("c.jpg"), Some(3));
-        assert_eq!(s.detail_number("d.jpg"), Some(4));
-        assert_eq!(s.detail_number("nope.jpg"), None);
+        assert_eq!(s.detail_label("c.jpg").as_deref(), Some("3"));
+        assert_eq!(s.detail_label("d.jpg").as_deref(), Some("4"));
+        assert_eq!(s.detail_pos("nope.jpg"), None);
         s.overviews.clear(); // a surface with only detail photos
-        assert_eq!(s.detail_number("a.jpg"), Some(1));
-        assert_eq!(s.detail_number("d.jpg"), Some(4));
+        assert_eq!(s.detail_label("a.jpg").as_deref(), Some("1"));
+        assert_eq!(s.detail_label("d.jpg").as_deref(), Some("4"));
     }
 
     #[test]
@@ -525,11 +570,11 @@ mod tests {
         for f in ["a.jpg", "b.jpg", "c.jpg"] {
             s.details.insert(f.into(), Detail::default());
         }
-        assert_eq!(s.detail_number("a.jpg"), Some(1)); // name order without a wish
+        assert_eq!(s.detail_label("a.jpg").as_deref(), Some("1")); // name order without a wish
         s.order = vec!["c.jpg".into(), "a.jpg".into()];
-        assert_eq!(s.detail_number("c.jpg"), Some(1));
-        assert_eq!(s.detail_number("a.jpg"), Some(2));
-        assert_eq!(s.detail_number("b.jpg"), Some(3), "unlisted files follow");
+        assert_eq!(s.detail_label("c.jpg").as_deref(), Some("1"));
+        assert_eq!(s.detail_label("a.jpg").as_deref(), Some("2"));
+        assert_eq!(s.detail_label("b.jpg").as_deref(), Some("3"), "unlisted files follow");
     }
 
     #[test]
@@ -606,10 +651,10 @@ mod tests {
         let s = &room.surfaces["W1"];
         assert!(s.poor.is_empty());
         assert_eq!(s.overviews[0].file, "o2.jpg");
-        assert_eq!(s.overviews[0].arrows[1].detail.as_deref(), Some("new.jpg"));
+        assert_eq!(s.overviews[0].arrows[1].details, ["new.jpg"]);
         assert_eq!(s.details["new.jpg"].arrows.len(), 2);
         assert!(!s.details.contains_key("b.jpg"));
-        assert_eq!(s.detail_number("new.jpg"), Some(2));
+        assert_eq!(s.detail_label("new.jpg").as_deref(), Some("2"));
         // positions belong to the old picture: all arrows of the replaced photos must be set again
         assert!(s.details["new.jpg"].arrows.iter().all(|a| a.stale));
         assert!(s.overviews[0].arrows.iter().all(|a| a.stale));
@@ -686,8 +731,8 @@ mod tests {
         let d = room.detach_photo("W1", "b.jpg").unwrap();
         assert_eq!(d.arrows.len(), 2);
         let s = &room.surfaces["W1"];
-        assert!(!s.details.contains_key("b.jpg") && s.detail_number("b.jpg").is_none());
-        assert_eq!(s.overviews[0].arrows[1].detail, None);
+        assert!(!s.details.contains_key("b.jpg") && s.detail_pos("b.jpg").is_none());
+        assert!(s.overviews[0].arrows[1].details.is_empty());
         room.detach_photo("W1", "o.jpg"); // the overview itself
         assert!(room.surfaces["W1"].overviews.is_empty());
         assert!(room.detach_photo("W9", "x.jpg").is_none());
@@ -783,7 +828,7 @@ mod tests {
             .map(|i| (i.file.unwrap_or_default(), i.problem))
             .collect();
         assert!(probs.contains(&("b.jpg".into(), "Datei fehlt".into())));
-        assert!(probs.contains(&("b.jpg".into(), "Pfeil ohne Text".into())));
+        assert!(!probs.iter().any(|p| p.1 == "Pfeil ohne Text"), "optional on details");
         assert!(probs.contains(&("c.jpg".into(), "Detail ohne Übersichtspfeil".into())));
     }
 }

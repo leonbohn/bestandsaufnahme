@@ -338,9 +338,9 @@ pub async fn build_report(
                 .details
                 .iter()
                 .filter(|(f, _)| has(key, f))
-                .map(|(f, d)| (sf.detail_number(f), f, d))
+                .map(|(f, d)| (sf.detail_pos(f), f, d))
                 .collect();
-            details.sort_by_key(|(no, f, _)| (no.unwrap_or(usize::MAX), (*f).clone()));
+            details.sort_by_key(|(pos, f, _)| (pos.unwrap_or((usize::MAX, None)), (*f).clone()));
             // every detail page gets a unique label so legends can link to it
             let page_ids: HashMap<&String, String> = details
                 .iter()
@@ -357,19 +357,22 @@ pub async fn build_report(
                 let mut arrows = vec![];
                 for a in &o.arrows {
                     no += 1;
-                    let detail = a.detail.as_ref();
-                    let target = detail
-                        .and_then(|d| sf.detail_number(d))
-                        .map_or(String::new(), |d| format!("Detail {d}"));
-                    let target_id = detail.and_then(|d| page_ids.get(d));
-                    arrows.push(json!({ "no": no.to_string(), "from": a.from, "to": a.to, "text": a.label, "target": target, "target_id": target_id, "stale": a.stale, "area": a.area }));
+                    let targets: Vec<_> = a
+                        .details
+                        .iter()
+                        .filter_map(|d| {
+                            let label = sf.detail_label(d)?;
+                            Some(json!({ "text": format!("Detail {label}"), "id": page_ids.get(d) }))
+                        })
+                        .collect();
+                    arrows.push(json!({ "no": no.to_string(), "from": a.from, "to": a.to, "text": a.label, "targets": targets, "stale": a.stale, "area": a.area }));
                 }
                 p["arrows"] = Value::Array(arrows);
                 overviews.push(p);
             }
             let mut dv = vec![];
-            for (dno, file, d) in details {
-                let label = dno.map_or("?".to_string(), |x| x.to_string());
+            for (_, file, d) in details {
+                let label = sf.detail_label(file).unwrap_or_else(|| "?".into());
                 let mut p = photo(cache, work, &mut n, id, key, file).await?;
                 let arrows: Vec<_> = d.arrows.iter().enumerate()
                     .map(|(i, a)| json!({ "no": format!("{label}.{}", i + 1), "from": a.from, "to": a.to, "text": a.label, "stale": a.stale, "area": a.area }))
@@ -435,7 +438,8 @@ mod tests {
             id: "a".into(),
             from: [0.2, 0.3],
             to: [0.5, 0.6],
-            detail: Some("d.jpg".into()),
+            details: vec!["d.jpg".into()],
+            detail: None,
             label: String::new(),
         };
         let da = DetailArrow {
@@ -519,10 +523,10 @@ mod tests {
         .await
         .unwrap();
         let w1 = &report["rooms"][0]["surfaces"][0];
-        assert_eq!(w1["overviews"][0]["arrows"][0]["target"], "Detail 1");
+        assert_eq!(w1["overviews"][0]["arrows"][0]["targets"][0]["text"], "Detail 1");
         assert_eq!(w1["details"][0]["arrows"][0]["no"], "1.1");
         assert_eq!(
-            w1["overviews"][0]["arrows"][0]["target_id"],
+            w1["overviews"][0]["arrows"][0]["targets"][0]["id"],
             w1["details"][0]["id"]
         );
         assert_eq!(report["rooms"][0]["axes"], "1-2 x A-C");
